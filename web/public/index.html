@@ -1,0 +1,1141 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>AgentFlowEditor (AFE) - AI Agent 编排工作流与监控看板</title>
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="css/theme.css">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body data-theme="light">
+
+  <div class="app-container">
+    <!-- Pull to Refresh Bar (Mobile) -->
+    <div id="pull-refresh-bar" class="pull-refresh-bar">下拉以刷新看板...</div>
+
+    <!-- Header Navigation -->
+    <header class="app-header">
+      <div class="brand">
+        <button id="btn-toggle-sidebar" class="btn btn-sm btn-icon mobile-sidebar-toggle" title="工作目录列表">📁</button>
+        <img src="favicon.svg" alt="Logo" class="brand-icon">
+        <span class="brand-title">AgentFlowEditor</span>
+        <span class="brand-badge">AFE</span>
+        <div class="connection-indicator">
+          <span id="connection-dot" class="status-dot connecting"></span>
+          <span id="connection-text" style="display: none;">连接中...</span>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button id="btn-toggle-theme" class="btn btn-sm" title="切换暗黑/亮色模式">🌙 暗黑</button>
+        <button id="btn-refresh" class="btn btn-sm" title="立即刷新">🔄 刷新</button>
+        <button id="btn-history-task" class="btn btn-sm" title="历史卡片检索与新建复制">📋 历史/新建</button>
+        <button id="btn-tag-manage" class="btn btn-sm" title="管理所有标签">🏷️ 标签管理</button>
+        <button id="btn-toggle-chains" class="btn btn-sm" title="配置任务串联" style="display: none;">🔗 串联</button>
+        <button id="btn-open-chat" class="btn btn-sm" title="打开 Agent 对话面板">💬 对话</button>
+        <button id="btn-settings" class="btn btn-sm btn-primary" title="系统设置">⚙️ 设置</button>
+      </div>
+    </header>
+
+    <!-- App Body (Sidebar + Main Content) -->
+    <div class="app-body">
+      <!-- Mobile Sidebar Backdrop -->
+      <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
+
+      <!-- Left Scrollable Sidebar -->
+      <aside id="app-sidebar" class="app-sidebar">
+        <div class="sidebar-header">
+          <div class="sidebar-title">
+            <span>📁 工作目录</span>
+            <span id="sidebar-dir-count" class="badge-count">0</span>
+          </div>
+          <button id="btn-show-add-dir" class="btn btn-sm btn-primary" title="添加新工作目录">➕ 添加</button>
+        </div>
+
+        <!-- Add Directory Inline Form -->
+        <div id="sidebar-add-panel" class="sidebar-add-panel" style="display: none;">
+          <div class="form-group" style="margin-bottom: 8px;">
+            <label class="form-label" style="font-size: 11.5px; margin-bottom: 4px;">1. 选择本地工作目录</label>
+            <button type="button" id="btn-browse-dir" class="btn btn-sm btn-primary" style="width: 100%; padding: 8px 10px; font-weight: 600;">
+              📁 浏览选择文件夹...
+            </button>
+          </div>
+
+          <div class="form-group" style="margin-bottom: 8px;">
+            <label class="form-label" for="input-dir-alias" style="font-size: 11.5px; margin-bottom: 3px;">2. 目录别名 (可选)</label>
+            <input type="text" id="input-dir-alias" class="form-input" style="padding: 6px 8px; font-size: 12px;" placeholder="如：在线课堂、Codex开发（选填）">
+          </div>
+
+          <div class="form-group" style="margin-bottom: 10px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 3px;">
+              <label class="form-label" for="input-new-dir" style="font-size: 11.5px; margin-bottom: 0;">选定路径</label>
+              <button type="button" id="btn-toggle-manual-path" class="link-btn" style="font-size: 11px;">手动编辑</button>
+            </div>
+            <input type="text" id="input-new-dir" class="form-input" style="padding: 6px 8px; font-size: 11.5px; font-family: var(--font-mono);" placeholder="选择后自动填充，或在此粘贴路径">
+          </div>
+
+          <div class="add-panel-actions">
+            <button type="button" id="btn-cancel-add-dir" class="btn btn-sm">取消</button>
+            <button type="button" id="btn-confirm-add-dir" class="btn btn-sm btn-primary">确认添加</button>
+          </div>
+        </div>
+
+        <!-- Directories Scrollable List -->
+        <div id="sidebar-dir-list" class="sidebar-dir-list"></div>
+
+        <!-- Sidebar Footer / Current Path Indicator -->
+        <div class="sidebar-footer">
+          <div class="sidebar-current-label">当前监控路径</div>
+          <div id="sidebar-current-path" class="sidebar-current-path" title="当前路径">-</div>
+        </div>
+      </aside>
+
+      <!-- Main Content -->
+      <main class="app-main">
+      <!-- Summary Stats -->
+      <section class="stats-bar">
+        <div class="stat-card active" data-status="all">
+          <span class="stat-label">全部任务</span>
+          <span id="stat-all" class="stat-value">0</span>
+        </div>
+        <div class="stat-card" data-status="waiting">
+          <span class="stat-label">等待中</span>
+          <span id="stat-waiting" class="stat-value" style="color: var(--status-waiting-fg, #64748b);">0</span>
+        </div>
+        <div class="stat-card" data-status="running">
+          <span class="stat-label">执行中</span>
+          <span id="stat-running" class="stat-value" style="color: var(--status-running-fg);">0</span>
+        </div>
+        <div class="stat-card" data-status="stale">
+          <span class="stat-label">已停滞</span>
+          <span id="stat-stale" class="stat-value" style="color: var(--status-stale-fg);">0</span>
+        </div>
+        <div class="stat-card" data-status="completed">
+          <span class="stat-label">已完成</span>
+          <span id="stat-completed" class="stat-value" style="color: var(--status-completed-fg);">0</span>
+        </div>
+        <div class="stat-card" data-status="blocked">
+          <span class="stat-label">已阻塞</span>
+          <span id="stat-blocked" class="stat-value" style="color: var(--status-blocked-fg);">0</span>
+        </div>
+        <div class="stat-card" data-status="stopped">
+          <span class="stat-label">已停止</span>
+          <span id="stat-stopped" class="stat-value" style="color: var(--status-stopped-fg);">0</span>
+        </div>
+      </section>
+
+      <!-- Filter Controls Toolbar -->
+      <section class="toolbar">
+        <div class="toolbar-left">
+          <div class="search-input-wrap">
+            <span class="search-icon">🔍</span>
+            <input type="text" id="filter-search" class="search-input" placeholder="搜索任务标题或 ID...">
+          </div>
+
+          <div class="date-range-filter" role="group" aria-label="创建日期范围">
+            <span class="date-range-label">创建日期</span>
+            <input type="date" id="filter-date-start" class="select-ctrl date-range-input" aria-label="开始日期">
+            <span class="date-range-separator">至</span>
+            <input type="date" id="filter-date-end" class="select-ctrl date-range-input" aria-label="结束日期">
+            <button type="button" id="btn-date-today" class="btn btn-sm" title="只显示今天创建的任务">今天</button>
+            <button type="button" id="btn-date-all" class="btn btn-sm" title="显示全部日期的任务">全部</button>
+          </div>
+
+          <!-- 状态多选筛选 -->
+          <div class="status-filter-wrap">
+            <button type="button" id="btn-status-filter-toggle" class="select-ctrl status-filter-btn" title="按状态筛选（支持多选）">
+              📊 <span id="status-filter-label">全部状态</span> <span id="status-filter-count-badge" class="tag-count-pill" style="display: none;">0</span> ▾
+            </button>
+            <div id="status-filter-dropdown" class="tag-filter-dropdown status-filter-dropdown" style="display: none; min-width: 220px;">
+              <div style="display: flex; justify-content: space-between; align-items: center; padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--border-color);">
+                <span style="font-size: 11.5px; font-weight: 600; color: var(--text-secondary);">选择显示状态（可多选）</span>
+                <div style="display: flex; gap: 8px;">
+                  <button type="button" id="btn-select-all-status" class="link-btn" style="font-size: 11.5px;">全选</button>
+                  <button type="button" id="btn-clear-status-filter" class="link-btn" style="font-size: 11.5px;">清空</button>
+                </div>
+              </div>
+              <div id="status-filter-list" class="tag-filter-items-list" style="max-height: 220px;">
+                <!-- 动态渲染状态复选框项 -->
+              </div>
+              <div class="tag-filter-actions" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center;">
+                <span id="status-filter-summary" style="font-size: 11px; color: var(--text-muted);">显示全部状态</span>
+                <button type="button" id="btn-close-status-filter" class="btn btn-sm" style="font-size: 11.5px; padding: 2px 8px;">完成</button>
+              </div>
+            </div>
+          </div>
+          <select id="filter-status" class="select-ctrl" style="display: none;">
+            <option value="all">全部状态</option>
+            <option value="waiting">等待中</option>
+            <option value="running">执行中</option>
+            <option value="stale">已停滞</option>
+            <option value="completed">已完成</option>
+            <option value="blocked">已阻塞</option>
+            <option value="timeout">已超时</option>
+            <option value="stopped">已停止</option>
+          </select>
+
+          <select id="filter-source" class="select-ctrl">
+            <option value="all">全部来源</option>
+          </select>
+
+          <!-- 标签多选与逻辑筛选 -->
+          <div class="tag-filter-wrap">
+            <button type="button" id="btn-tag-filter-toggle" class="select-ctrl tag-filter-btn" title="按标签筛选">
+              🏷️ 标签筛选 <span id="tag-filter-count-badge" class="tag-count-pill" style="display: none;">0</span> ▾
+            </button>
+            <div id="tag-filter-dropdown" class="tag-filter-dropdown" style="display: none;">
+              <div class="tag-filter-logic-row">
+                <span style="font-size: 11.5px; color: var(--text-secondary);">匹配模式：</span>
+                <label style="font-size: 11.5px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;">
+                  <input type="radio" name="tag-filter-mode" value="and" checked> 同时满足 (AND)
+                </label>
+                <label style="font-size: 11.5px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;">
+                  <input type="radio" name="tag-filter-mode" value="or"> 任一满足 (OR)
+                </label>
+              </div>
+              <div id="tag-filter-list" class="tag-filter-items-list">
+                <div style="font-size: 12px; color: var(--text-muted); padding: 8px;">暂无标签</div>
+              </div>
+              <div class="tag-filter-actions">
+                <button type="button" id="btn-clear-tags-filter" class="link-btn" style="font-size: 11.5px;">清空选择</button>
+                <button type="button" id="btn-close-tags-filter" class="btn btn-sm" style="font-size: 11.5px; padding: 2px 8px;">完成</button>
+              </div>
+            </div>
+          </div>
+
+          <label class="checkbox-label">
+            <input type="checkbox" id="filter-archived"> 显示已归档
+          </label>
+        </div>
+
+        <div class="toolbar-right">
+          <button id="btn-start-selected" class="btn btn-sm" disabled>▶ 启动选中 <span id="selected-count">0</span></button>
+          <div class="view-switch">
+            <button class="view-btn active" data-view="grid" title="看板卡片视图">▦ 卡片</button>
+            <button class="view-btn" data-view="table" title="列表表格视图">☰ 列表</button>
+            <button class="view-btn" data-view="canvas" title="编排画布视图">🗺️ 编排</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Task chain planner -->
+      <section id="chain-panel" class="chain-panel" style="display: none;">
+        <div class="chain-panel-header">
+          <div>
+            <div class="chain-panel-title">🔗 串联编排</div>
+            <div class="form-hint">支持一对多、多对一：从卡片拖到另一张卡片的顶部/底部端口创建连接，所有前置任务完成后才解锁；新任务仍需点击“启动”。</div>
+          </div>
+          <button id="btn-close-chains" class="btn btn-sm">收起</button>
+        </div>
+        <div class="chain-controls">
+          <select id="chain-select" class="select-ctrl" aria-label="选择串联"></select>
+          <input id="chain-name" class="form-input" placeholder="串联名称，例如：发布流程">
+          <button id="btn-new-chain" class="btn btn-sm">新建串联</button>
+          <button id="btn-delete-chain" class="btn btn-sm">删除</button>
+          <button id="btn-start-chain" class="btn btn-sm">▶ 启动整条串联</button>
+          <button id="btn-save-chains" class="btn btn-sm btn-primary">保存串联</button>
+        </div>
+        <div id="chain-dropzone" class="chain-dropzone">
+          <span class="chain-dropzone-empty">将任务卡拖到这里管理节点；连接关系请使用卡片端口创建</span>
+        </div>
+        <div id="chain-link-list" class="chain-link-list"></div>
+        <div class="chain-add-row">
+          <select id="chain-task-select" class="select-ctrl" aria-label="添加任务"></select>
+          <button id="btn-add-chain-task" class="btn btn-sm">添加任务</button>
+          <span id="chain-save-hint" class="form-hint">串联关系只保存到当前工作目录的 .state。</span>
+        </div>
+      </section>
+
+      <!-- Tasks Grid View -->
+      <div id="tasks-grid-wrap" class="tasks-grid-wrap">
+        <svg id="task-links-svg" class="task-links-svg" aria-hidden="true"></svg>
+        <section id="tasks-grid" class="tasks-grid"></section>
+      </div>
+
+      <!-- Tasks Table View -->
+      <section id="tasks-table-container" class="table-container" style="display: none;">
+        <table class="tasks-table">
+          <thead>
+            <tr>
+              <th class="col-id">ID</th>
+              <th class="col-title">标题</th>
+              <th class="col-source">来源</th>
+              <th class="col-status">状态</th>
+              <th class="col-progress">当前进度</th>
+              <th class="col-created">开始时间</th>
+              <th class="col-updated">更新时间</th>
+              <th class="col-actions">操作</th>
+            </tr>
+          </thead>
+          <tbody id="tasks-table-body"></tbody>
+        </table>
+      </section>
+
+      <!-- Tasks Orchestration Canvas View -->
+      <section id="tasks-canvas-container" class="canvas-container" style="display: none;">
+        <div class="canvas-toolbar">
+          <div class="canvas-toolbar-group">
+            <span class="canvas-toolbar-title" style="font-weight: 600; font-size: 13.5px;">🗺️ 任务编排画布</span>
+            <span class="form-hint" style="margin: 0; font-size: 11.5px;">将 A 拖到 B 上，A 成为 B 的下级；按住 Alt/Shift 拖动调整顺序</span>
+          </div>
+          <div class="canvas-toolbar-group canvas-selection-controls" style="display: flex; align-items: center; gap: 8px;">
+            <span id="canvas-selection-count" class="canvas-selection-badge" style="display: none; font-size: 12px; font-weight: 600; background: var(--bg-hover); padding: 3px 8px; border-radius: 12px; border: 1px solid var(--border-color);">已选 0 项</span>
+            <button type="button" id="btn-canvas-select-all" class="btn btn-sm" title="选中当前画布上所有卡片">全选</button>
+            <button type="button" id="btn-canvas-deselect-all" class="btn btn-sm" title="取消所有选择">取消选择</button>
+            <button type="button" id="btn-canvas-save-template" class="btn btn-sm btn-primary" style="display: none;" title="将选中的卡片保存为可复用的任务链模板">💾 保存为模板</button>
+            <button type="button" id="btn-canvas-open-templates" class="btn btn-sm" title="查看与管理任务链模板库">📋 模板库</button>
+          </div>
+          <div class="canvas-toolbar-group canvas-zoom-controls" style="display: flex; align-items: center; gap: 6px;">
+            <button type="button" id="btn-canvas-zoom-out" class="btn btn-sm btn-icon" title="缩小 (Ctrl + 滚轮向下)">−</button>
+            <span id="canvas-zoom-text" class="canvas-zoom-label" style="font-size: 12px; font-weight: 600; min-width: 42px; text-align: center;">100%</span>
+            <button type="button" id="btn-canvas-zoom-in" class="btn btn-sm btn-icon" title="放大 (Ctrl + 滚轮向上)">+</button>
+            <button type="button" id="btn-canvas-zoom-reset" class="btn btn-sm" title="重置缩放">100%</button>
+            <button type="button" id="btn-canvas-fit" class="btn btn-sm" title="适应屏幕">适应屏幕</button>
+          </div>
+        </div>
+
+        <div id="canvas-viewport" class="canvas-viewport">
+          <div id="canvas-stage" class="canvas-stage">
+            <svg id="canvas-svg-layer" class="canvas-svg-layer">
+              <defs>
+                <marker id="arrow-marker" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--primary)" />
+                </marker>
+                <marker id="arrow-marker-active" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#0284c7" />
+                </marker>
+              </defs>
+            </svg>
+            <div id="canvas-nodes-container" class="canvas-nodes-container"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Empty State -->
+      <div id="empty-state" class="empty-state" style="display: none;">
+        <div class="empty-title">当前暂无匹配的任务</div>
+        <p class="form-hint">工作目录下没有符合筛选条件的任务卡片。可通过右上方设置修改工作目录或创建新卡片。</p>
+      </div>
+    </main>
+  </div> <!-- End app-body -->
+  </div> <!-- End app-container -->
+
+  <!-- Task Detail Drawer -->
+  <div id="drawer-backdrop" class="drawer-backdrop"></div>
+  <aside id="task-drawer" class="drawer">
+    <div class="drawer-header">
+      <div>
+        <span id="drawer-task-id" class="task-id-badge"></span>
+        <div id="drawer-task-title" class="drawer-title" style="margin-top: 4px;"></div>
+      </div>
+      <button id="drawer-close-btn" class="btn btn-sm btn-icon">✕</button>
+    </div>
+
+    <nav class="drawer-nav">
+      <button class="drawer-tab active" data-tab="overview">任务概览</button>
+      <button class="drawer-tab" data-tab="exec">执行设置</button>
+      <button class="drawer-tab" data-tab="feedback">回馈文档</button>
+      <button class="drawer-tab" data-tab="taskdoc">任务单</button>
+      <button class="drawer-tab" data-tab="command">执行命令</button>
+      <button class="drawer-tab" data-tab="parameters">参数</button>
+      <button class="drawer-tab" data-tab="raw">卡片 JSON</button>
+    </nav>
+
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+
+  <!-- Agent Chat Drawer -->
+  <aside id="chat-drawer" class="drawer chat-drawer" aria-label="Agent 对话">
+    <div class="drawer-header" style="flex: 0 0 auto;">
+      <div style="display: flex; align-items: center; gap: 8px;">
+        <span style="font-size: 16px;">💬</span>
+        <div>
+          <div id="chat-current-title" class="drawer-title" style="font-size: 14px; font-weight: 600;">新对话</div>
+          <div id="chat-meta-info" class="form-hint" style="margin: 0; font-size: 11px;">未绑定会话</div>
+        </div>
+      </div>
+      <div style="display: flex; align-items: center; gap: 6px;">
+        <button id="chat-drawer-close-btn" class="btn btn-sm btn-icon">✕</button>
+      </div>
+    </div>
+
+    <div class="chat-workspace">
+      <nav class="chat-sidebar" aria-label="对话导航">
+        <button type="button" id="btn-chat-new" class="chat-new-tab active" role="tab" aria-selected="true" aria-controls="chat-main">＋ 新对话</button>
+        <div class="chat-sidebar-heading">
+          <span>历史对话</span>
+          <button type="button" id="btn-chat-history" class="link-btn" title="刷新历史对话">刷新</button>
+        </div>
+        <div class="chat-sidebar-scroll">
+          <div id="chat-list-loading" class="chat-list-notice" style="display: none;">正在加载…</div>
+          <div id="chat-list-empty" class="chat-list-notice" style="display: none;">暂无历史对话</div>
+          <div id="chat-history-container" role="tablist" aria-label="历史对话" aria-orientation="vertical"></div>
+        </div>
+      </nav>
+      <section id="chat-main" class="chat-main" role="tabpanel" aria-label="当前对话">
+
+    <!-- Chat Messages Stream -->
+    <div id="chat-messages-container" class="chat-messages-container" style="flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px;">
+      <div id="chat-welcome-box" style="text-align: center; padding: 40px 16px; color: var(--text-muted);">
+        <div style="font-size: 32px; margin-bottom: 8px;">🤖</div>
+        <div style="font-weight: 600; font-size: 14px;">已就绪，请输入消息开始对话</div>
+        <div style="font-size: 12px; margin-top: 4px;">可勾选底部“同时生成任务卡片”，将对话直接固化为任务单。</div>
+      </div>
+    </div>
+
+    <!-- Chat Input Footer -->
+    <div class="chat-footer" style="flex: 0 0 auto; padding: 12px 16px; border-top: 1px solid var(--border-color); background: var(--bg-card);">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+        <label class="checkbox-label" style="display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12px;">
+          <input type="checkbox" id="check-chat-gen-card">
+          <span>同时生成任务卡片 (写入 tasks 目录)</span>
+        </label>
+        <span id="chat-status-indicator" style="font-size: 11.5px; color: var(--text-muted);">就绪</span>
+      </div>
+      <div style="display: flex; gap: 8px; align-items: flex-end;">
+        <textarea id="input-chat-content" class="form-input" rows="2" style="flex: 1; resize: none; font-size: 13px;" placeholder="输入消息... (Ctrl + Enter 快捷发送)"></textarea>
+        <button type="button" id="btn-chat-stop" class="btn btn-sm" style="display: none; background: #dc3545; color: #fff; height: 38px;" title="中断当前执行">⏹️ 停止</button>
+        <button type="button" id="btn-chat-send" class="btn btn-sm btn-primary" style="height: 38px; min-width: 60px;">发送</button>
+      </div>
+      <div class="chat-params-bar">
+        <label for="chat-param-agent">Agent
+          <select id="chat-param-agent" class="form-input"></select>
+        </label>
+        <label for="chat-param-model">Model
+          <select id="chat-param-model" class="form-input"></select>
+        </label>
+        <label for="chat-param-effort">强度
+          <select id="chat-param-effort" class="form-input">
+            <option value="">默认</option>
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+            <option value="xhigh">xhigh</option>
+            <option value="max">max</option>
+          </select>
+        </label>
+        <label for="chat-param-permission">权限
+          <select id="chat-param-permission" class="form-input">
+            <option value="">默认</option>
+            <option value="ask">ask</option>
+            <option value="accept-edits">accept-edits</option>
+            <option value="plan">plan</option>
+            <option value="auto">auto (自动批准)</option>
+          </select>
+        </label>
+      </div>
+    </div>
+      </section>
+    </div>
+  </aside>
+
+  <div id="modal-directory-picker" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="directory-picker-title" style="display: none;">
+    <div class="modal-box" style="width: min(640px, 94vw); max-height: 80vh; display: flex; flex-direction: column;">
+      <div class="modal-header">
+        <h3 id="directory-picker-title" class="modal-title">选择本地工作目录</h3>
+        <button id="btn-directory-picker-close" class="modal-close" aria-label="关闭目录选择">&times;</button>
+      </div>
+      <div class="modal-body" style="overflow-y: auto; min-height: 0;">
+        <label class="form-label" for="directory-picker-path">目录路径</label>
+        <div style="display: flex; gap: 8px; margin-bottom: 10px;">
+          <input id="directory-picker-path" class="form-input" style="flex: 1; min-width: 0;" placeholder="输入绝对路径后点击前往">
+          <button id="btn-directory-picker-go" class="btn btn-sm">前往</button>
+        </div>
+        <div style="display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap;">
+          <button id="btn-directory-picker-parent" class="btn btn-sm">↑ 上一级</button>
+          <button id="btn-directory-picker-root" class="btn btn-sm">根目录</button>
+          <button id="btn-directory-picker-native" class="btn btn-sm">系统对话框…</button>
+        </div>
+        <p id="directory-picker-status" class="form-hint" role="status"></p>
+        <div id="directory-picker-folders" style="display: flex; flex-direction: column; gap: 6px; min-height: 150px;"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-directory-picker-cancel" class="btn">取消</button>
+        <button id="btn-directory-picker-select" class="btn btn-primary" disabled>选择此目录</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal Dialog -->
+  <div id="settings-modal" class="modal-backdrop">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 style="font-size: 16px; font-weight: 700;">系统与 Agent 设置</h3>
+        <button id="modal-close-btn" class="btn btn-sm btn-icon">✕</button>
+      </div>
+
+      <nav class="modal-tabs">
+        <button class="modal-tab-btn active" data-tab="general">常规设置</button>
+        <button class="modal-tab-btn" data-tab="agents">Agent CLI</button>
+        <button class="modal-tab-btn" data-tab="advanced">高级设置 (Agent 协议)</button>
+      </nav>
+
+      <div class="modal-body">
+        <!-- Tab 1: General Settings -->
+        <div id="tab-settings-general">
+          <div class="form-group">
+            <label class="form-label" for="cfg-workdir">任务监控工作目录 (必须为绝对路径)</label>
+            <input type="text" id="cfg-workdir" class="form-input">
+            <div class="form-hint">包含任务卡片子目录与任务/回馈文档的项目根目录。</div>
+          </div>
+
+          <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px;">
+            <div class="form-group">
+              <label class="form-label" for="cfg-poll">轮询间隔 (秒)</label>
+              <input type="number" id="cfg-poll" class="form-input" min="10" max="600">
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="cfg-maxwatch">最长监视时长 (小时)</label>
+              <input type="number" id="cfg-maxwatch" class="form-input" step="0.5" min="1">
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="cfg-stale">停滞判定阈值 (分钟)</label>
+              <input type="number" id="cfg-stale" class="form-input" step="1" min="1">
+            </div>
+          </div>
+
+          <div class="form-group" style="margin-top: 10px;">
+            <label class="form-label">事件推送通知</label>
+            <label class="form-checkbox-row">
+              <input type="checkbox" id="cfg-notify-completed"> 任务完成时通知
+            </label>
+            <label class="form-checkbox-row">
+              <input type="checkbox" id="cfg-notify-blocked"> 任务阻塞时通知
+            </label>
+            <label class="form-checkbox-row">
+              <input type="checkbox" id="cfg-notify-stale"> 任务停滞超时时通知
+            </label>
+          </div>
+
+          <hr style="border: none; border-top: 1px solid var(--border-color); margin: 16px 0;">
+
+          <div class="form-group">
+            <label class="form-checkbox-row" style="font-weight: 600;">
+              <input type="checkbox" id="cfg-bark-enabled"> 启用 Bark 手机即时推送
+            </label>
+          </div>
+
+          <div class="form-group">
+            <label class="form-label" for="cfg-bark-addr">Bark 服务器地址 (例如: https://api.day.app)</label>
+            <input type="text" id="cfg-bark-addr" class="form-input" placeholder="https://api.day.app">
+          </div>
+
+          <div class="form-group">
+            <label class="form-label" for="cfg-bark-key">Bark 设备 Key</label>
+            <input type="password" id="cfg-bark-key" class="form-input" placeholder="输入设备标识 Key">
+            <div class="form-hint">仅向指定设备推送任务标题与状态变更，保护隐私安全。</div>
+          </div>
+
+          <hr style="border: none; border-top: 1px solid var(--border-color); margin: 16px 0;">
+
+          <!-- Security & Access Control -->
+          <div class="form-group">
+            <label class="form-label" style="font-weight: 700; font-size: 13px;">🔒 安全与访问控制</label>
+            <div style="background-color: var(--bg-muted); border: 1px solid var(--border-color); border-radius: var(--radius-sm); padding: 12px; margin-top: 6px;">
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+                <label class="form-label" style="margin-bottom: 0; font-weight: 600;">访问口令</label>
+                <div style="display: flex; gap: 8px;">
+                  <button type="button" id="btn-view-password" class="btn btn-sm">👁️ 查看口令</button>
+                  <button type="button" id="btn-reset-password" class="btn btn-sm">🔄 重置口令</button>
+                </div>
+              </div>
+              <div id="password-display-container" style="display: none; margin-top: 8px; padding: 8px 10px; background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 4px; font-family: var(--font-mono); font-size: 13px; word-break: break-all; color: var(--text-primary); justify-content: space-between; align-items: center;">
+                <span id="text-access-password"></span>
+                <button type="button" id="btn-copy-password" class="link-btn" style="margin-left: 8px; font-size: 12px; cursor: pointer;">复制</button>
+              </div>
+              <div class="form-hint" style="margin-top: 6px;">首次启动已自动生成安全随机口令。调用执行类或写入类接口时需验证口令。</div>
+
+              <div style="margin-top: 14px;">
+                <label class="form-checkbox-row" style="font-weight: 600;">
+                  <input type="checkbox" id="cfg-allow-lan"> 允许局域网设备访问 (监听 0.0.0.0)
+                </label>
+                <div id="lan-warning-box" style="margin-top: 6px; padding: 8px 10px; background-color: rgba(220, 53, 69, 0.1); border-left: 3px solid #dc3545; border-radius: 2px; font-size: 12px; color: #dc3545; line-height: 1.4;">
+                  ⚠️ <strong>安全风险提示</strong>：开启局域网访问后，同一局域网内的其他设备均可连接本看板。请务必妥善保管好上方访问口令。<strong>修改此选项后需要重启服务才生效</strong>。
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div style="background: var(--bg-muted); border: 1px solid var(--border-color); border-radius: var(--radius-sm); padding: 10px 12px; margin-top: 14px; display: flex; justify-content: space-between; align-items: center; gap: 10px;">
+            <div>
+              <div style="font-weight: 600; font-size: 13px;">🌐 Agent CLI 网络代理</div>
+              <div class="form-hint" style="margin-top: 2px;" id="general-proxy-status-hint">当前状态：未启用代理</div>
+            </div>
+            <button type="button" id="btn-goto-proxy-settings" class="btn btn-sm">前往配置代理</button>
+          </div>
+        </div>
+
+        <!-- Tab: Agent CLI Registry & Detection -->
+        <div id="tab-settings-agents" style="display: none;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 10px; flex-wrap: wrap;">
+            <div>
+              <div style="font-weight: 600; font-size: 13.5px;">本机 Agent CLI 检测与管理</div>
+              <div class="form-hint">检测各 Agent 的 CLI 安装情况与版本号。支持为每个 Agent 手动指定绝对路径。</div>
+            </div>
+            <button type="button" id="btn-detect-all-agents" class="btn btn-sm btn-primary">🔄 全部重新检测</button>
+          </div>
+
+          <div class="table-container" style="border: 1px solid var(--border-color); border-radius: var(--radius-sm); overflow-x: auto; margin-bottom: 12px;">
+            <table class="tasks-table" style="width: 100%; min-width: 580px;">
+              <thead>
+                <tr>
+                  <th style="width: 130px;">Agent</th>
+                  <th style="width: 110px;">状态</th>
+                  <th>命令路径</th>
+                  <th style="width: 110px;">版本</th>
+                  <th style="width: 150px; text-align: right;">操作</th>
+                </tr>
+              </thead>
+              <tbody id="agents-table-body">
+                <tr><td colspan="5" style="text-align: center; color: var(--text-muted); padding: 16px;">正在加载 Agent 列表...</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div id="agent-manual-hint" class="form-hint" style="line-height: 1.5; padding: 8px 12px; background: var(--bg-muted); border-radius: var(--radius-sm);">
+            💡 <strong>说明</strong>：未安装或未配置的 Agent 支持手动指定本地封装的 CLI/脚本路径；保存手动路径需验证访问口令。
+          </div>
+
+          <!-- Agent CLI Proxy Settings Section -->
+          <div style="margin-top: 18px; border-top: 1px solid var(--border-color); padding-top: 14px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; flex-wrap: wrap; gap: 8px;">
+              <div style="font-weight: 600; font-size: 13.5px;">🌐 Agent CLI 网络代理设置 (Proxy)</div>
+              <span id="proxy-status-pill" class="status-badge" style="background: rgba(107, 114, 128, 0.15); color: #6b7280; font-size: 11px; padding: 2px 8px;">未启用代理</span>
+            </div>
+            <div class="form-hint" style="margin-bottom: 12px;">启动 Agent CLI（如 agy、codex、gemini、claude 等）执行任务、会话对话或拉取模型时，自动先读取此配置并注入代理环境变量，确保外网模型 API 连接顺畅。</div>
+
+            <div class="form-group" style="margin-bottom: 12px; background: var(--bg-muted); padding: 10px 12px; border-radius: var(--radius-sm); border: 1px solid var(--border-color);">
+              <label class="form-checkbox-row" style="font-weight: 600;">
+                <input type="checkbox" id="cfg-proxy-enabled"> 启用 Agent CLI 网络代理（启动前注入 HTTP_PROXY / HTTPS_PROXY 等）
+              </label>
+              <div class="form-hint" style="margin-top: 4px;">开启后，看板启动 Agent 子进程时将附带代理环境变量；关闭时恢复直连。</div>
+            </div>
+
+            <div id="proxy-config-fields" style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+              <div class="form-group" style="margin-bottom: 0;">
+                <label class="form-label" for="cfg-proxy-http">HTTP 代理 (HTTP_PROXY) <span style="color: var(--primary);">*</span></label>
+                <input type="text" id="cfg-proxy-http" class="form-input" placeholder="例如: http://127.0.0.1:7890">
+                <div class="form-hint">常见本地代理端口如 7890 (Clash)、10809 (v2ray) 等。</div>
+              </div>
+
+              <div class="form-group" style="margin-bottom: 0;">
+                <label class="form-label" for="cfg-proxy-https">HTTPS 代理 (HTTPS_PROXY)</label>
+                <input type="text" id="cfg-proxy-https" class="form-input" placeholder="留空则自动复用 HTTP 代理">
+                <div class="form-hint">若与 HTTP 代理相同可留空。</div>
+              </div>
+
+              <div class="form-group" style="margin-bottom: 0;">
+                <label class="form-label" for="cfg-proxy-all">SOCKS5 / 全局代理 (ALL_PROXY)</label>
+                <input type="text" id="cfg-proxy-all" class="form-input" placeholder="例如: socks5://127.0.0.1:10808 (可选)">
+                <div class="form-hint">支持 socks5:// 协议，可选配置。</div>
+              </div>
+
+              <div class="form-group" style="margin-bottom: 0;">
+                <label class="form-label" for="cfg-proxy-no">绕过代理列表 (NO_PROXY)</label>
+                <input type="text" id="cfg-proxy-no" class="form-input" placeholder="localhost,127.0.0.1,::1">
+                <div class="form-hint">不走代理的地址，逗号分隔。</div>
+              </div>
+            </div>
+
+            <!-- Dynamic Environment Variable & Command Preview Box -->
+            <div id="proxy-preview-container" style="background: var(--bg-card); border: 1px solid var(--border-color); border-radius: var(--radius-sm); padding: 10px 12px; margin-bottom: 12px;">
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                <span style="font-size: 12px; font-weight: 600; color: var(--text-secondary);">💡 启动注入的环境变量与终端命令示例</span>
+                <div style="display: flex; gap: 6px;">
+                  <button type="button" id="btn-copy-proxy-cmd-win" class="btn btn-xs link-btn" style="font-size: 11px;">复制 CMD</button>
+                  <button type="button" id="btn-copy-proxy-cmd-ps" class="btn btn-xs link-btn" style="font-size: 11px;">复制 PS</button>
+                  <button type="button" id="btn-copy-proxy-cmd-bash" class="btn btn-xs link-btn" style="font-size: 11px;">复制 Bash</button>
+                </div>
+              </div>
+              <pre id="proxy-env-code-preview" style="margin: 0; padding: 8px 10px; background: var(--bg-muted); border-radius: 4px; font-family: var(--font-mono); font-size: 11.5px; color: var(--text-primary); white-space: pre-wrap; word-break: break-all;">(未启用代理)</pre>
+            </div>
+          </div>
+
+          <!-- Agent Defaults Section -->
+          <div style="margin-top: 18px; border-top: 1px solid var(--border-color); padding-top: 14px;">
+            <div style="font-weight: 600; font-size: 13.5px; margin-bottom: 4px;">Agent 默认执行参数配置</div>
+            <div class="form-hint" style="margin-bottom: 12px;">指定任务未声明 Agent 时的全局默认执行者，并为每个 Agent 配置默认模型、强度与权限。</div>
+
+            <div class="form-group" style="margin-bottom: 14px; background: var(--bg-muted); padding: 10px 12px; border-radius: var(--radius-sm); border: 1px solid var(--border-color);">
+              <label class="form-label" for="cfg-default-agent-select" style="font-weight: 600; display: flex; align-items: center; justify-content: space-between;">
+                <span>📌 看板全局默认 Agent (Default Agent)</span>
+                <span class="status-badge" style="background: rgba(16, 185, 129, 0.15); color: #059669; font-size: 11px; padding: 1px 6px;">卡片未指定 agent 时生效</span>
+              </label>
+              <div class="form-hint" style="margin-bottom: 8px;">当任务卡片 JSON 中未指定 <code>agent</code> 字段时，系统将默认使用此 Agent 执行任务与生成命令。</div>
+              <select id="cfg-default-agent-select" class="form-input" style="max-width: 280px;">
+                <option value="antigravity">Antigravity (agy)</option>
+                <option value="codex">Codex CLI</option>
+                <option value="gemini">Gemini CLI</option>
+                <option value="claude">Claude Code</option>
+                <option value="deepseek">DeepSeek</option>
+                <option value="workbuddy">WorkBuddy</option>
+              </select>
+            </div>
+
+            <div class="form-group">
+              <label class="form-label" for="cfg-task-concurrency">任务最大并发数</label>
+              <input id="cfg-task-concurrency" type="number" min="1" max="32" class="form-input" value="5">
+              <label class="form-label" for="cfg-task-retries">失败默认重试次数</label>
+              <input id="cfg-task-retries" type="number" min="0" max="10" class="form-input" value="0">
+              <label class="form-label" for="cfg-task-retry-delay">重试间隔（秒）</label>
+              <input id="cfg-task-retry-delay" type="number" min="0" max="3600" class="form-input" value="5">
+              <div class="form-hint">任务可单独覆盖重试设置。已排队任务在重启后继续调度；执行中断的任务保留记录，等待手动恢复。</div>
+            </div>
+            <div style="font-weight: 600; font-size: 13px; margin-bottom: 8px; color: var(--text-color);">⚙️ 各 Agent 个性化默认参数 (Model / Effort / Permission)</div>
+            <div style="display: grid; grid-template-columns: 160px 1fr; gap: 12px; margin-bottom: 10px;">
+              <div class="form-group" style="margin-bottom: 0;">
+                <label class="form-label" for="cfg-agent-default-select">选择配置的 Agent</label>
+                <select id="cfg-agent-default-select" class="form-input">
+                  <option value="antigravity">Antigravity (agy)</option>
+                  <option value="codex">Codex CLI</option>
+                  <option value="gemini">Gemini CLI</option>
+                  <option value="claude">Claude Code</option>
+                  <option value="deepseek">DeepSeek</option>
+                  <option value="workbuddy">WorkBuddy</option>
+                </select>
+              </div>
+
+              <div class="form-group" style="margin-bottom: 0;">
+                <label class="form-label" for="cfg-agent-default-model">默认模型 (Model)</label>
+                <div style="display: flex; gap: 6px;">
+                  <input type="text" id="cfg-agent-default-model" class="form-input" placeholder="手动输入或从建议选择" list="agent-model-suggestions">
+                  <button type="button" id="btn-fetch-agent-models" class="btn btn-sm" style="white-space: nowrap;">获取模型列表</button>
+                </div>
+                <datalist id="agent-model-suggestions"></datalist>
+              </div>
+            </div>
+
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+              <div class="form-group" style="margin-bottom: 0;">
+                <label class="form-label" for="cfg-agent-default-effort">默认强度 (Effort)</label>
+                <select id="cfg-agent-default-effort" class="form-input">
+                  <option value="">(不设置)</option>
+                  <option value="low">low (低推理强度)</option>
+                  <option value="medium">medium (中推理强度)</option>
+                  <option value="high">high (高推理强度)</option>
+                  <option value="xhigh">xhigh (极高推理强度)</option>
+                  <option value="max">max (最大推理强度)</option>
+                </select>
+              </div>
+
+              <div class="form-group" style="margin-bottom: 0;">
+                <label class="form-label" for="cfg-agent-default-perm">默认权限 (Permission)</label>
+                <select id="cfg-agent-default-perm" class="form-input">
+                  <option value="">(不设置)</option>
+                  <option value="ask">ask (每步询问确认)</option>
+                  <option value="accept-edits">accept-edits (自动批准编辑)</option>
+                  <option value="plan">plan (只读规划模式)</option>
+                  <option value="auto">auto (全部自动批准，高危)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-group" style="margin-top: 10px; margin-bottom: 0; padding: 10px 12px; background: rgba(239, 68, 68, 0.05); border: 1px dashed rgba(239, 68, 68, 0.3); border-radius: var(--radius-sm);">
+              <label class="form-checkbox-row" style="color: #dc2626; font-weight: 600;">
+                <input type="checkbox" id="cfg-allow-auto-default"> 允许把“全部自动批准 (auto)”设为默认值
+              </label>
+              <div class="form-hint" style="color: #b91c1c;">
+                ⚠️ <strong>高危提示</strong>：默认禁止将 auto 设为全局默认权限。勾选此项后，才允许在上方默认权限中选择 auto。未开启时若保存 auto 默认值将被系统安全策略直接拒绝。
+              </div>
+            </div>
+          </div>
+        </div>
+        <div id="tab-settings-advanced" style="display: none;">
+          <div style="background-color: var(--primary-subtle); color: var(--primary); padding: 10px 14px; border-radius: var(--radius-sm); margin-bottom: 16px; font-size: 12.5px;">
+            💡 配置任意外部 Agent（如 Claude、Codex、Agy、自定义 LLM Agent）写入任务卡片与状态汇报的统一规范。
+          </div>
+
+          <div class="form-group">
+            <label class="form-label" for="cfg-adv-subdir">任务卡片子目录名</label>
+            <input type="text" id="cfg-adv-subdir" class="form-input" value="tasks">
+            <div class="form-hint">工作目录下的相对路径，所有任务卡片存储于此。</div>
+          </div>
+
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+            <div class="form-group">
+              <label class="form-label" for="cfg-adv-source">默认 Agent 来源 (source)</label>
+              <input type="text" id="cfg-adv-source" class="form-input" value="custom-agent">
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="cfg-adv-sources">常用来源列表 (逗号分隔)</label>
+              <input type="text" id="cfg-adv-sources" class="form-input" value="codex, agy, claude">
+            </div>
+          </div>
+
+          <label class="form-checkbox-row" style="margin-top: 12px;">
+            <input type="checkbox" id="cfg-adv-auto-start"> 新建任务允许自动启动
+          </label>
+          <div class="form-hint">默认关闭。关闭时，Agent 任务必须在看板点击“启动”后才会进入执行监控。</div>
+
+          <label class="form-checkbox-row" style="margin-top: 12px; font-weight: 600;">
+            <input type="checkbox" id="cfg-auto-trigger-pipeline"> 任务依赖完成自动触发（下游任务自动执行已预写命令）
+          </label>
+          <div class="form-hint">开启后，当某一上游任务完成（检测到 DONE-）且下游任务的所有前置依赖全部就绪时，系统自动执行其预写入的 command.txt 命令并启动监控。</div>
+
+          <div class="form-group">
+            <label class="form-label" for="cfg-adv-marker">完成标记模板 (doneMarker)</label>
+            <input type="text" id="cfg-adv-marker" class="form-input" value="DONE-{id}">
+            <div class="form-hint">{id} 会自动替换为具体任务标识，需为单行。</div>
+          </div>
+
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+            <div class="form-group">
+              <label class="form-label" for="cfg-adv-blocked">默认阻塞标记前缀</label>
+              <input type="text" id="cfg-adv-blocked" class="form-input" value="BLOCKED:">
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="cfg-adv-progress">默认推进阶段前缀</label>
+              <input type="text" id="cfg-adv-progress" class="form-input" value="PROGRESS:">
+            </div>
+          </div>
+
+          <div style="margin-top: 16px; display: flex; gap: 10px; flex-wrap: wrap;">
+            <button type="button" id="btn-copy-prompt" class="btn btn-primary" style="flex: 1;">📋 复制 Agent 派发 Prompt</button>
+            <button type="button" id="btn-download-protocol" class="btn" style="flex: 1;">📥 导出 .agent-protocol.json</button>
+          </div>
+
+          <div class="form-group" style="margin-top: 14px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+              <label class="form-label" for="preview-agent-prompt" style="font-weight: 700; margin-bottom: 0;">📋 Agent 协作语录实时预览</label>
+              <span class="form-hint" style="font-size: 11px;">上方修改实时同步</span>
+            </div>
+            <textarea id="preview-agent-prompt" class="form-textarea" readonly rows="10" style="font-family: var(--font-mono); font-size: 11.5px; line-height: 1.5; background: var(--bg-muted); color: var(--text-primary); border-color: var(--border-color); resize: vertical;" placeholder="正在生成 Agent 协作语录..."></textarea>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" id="modal-cancel-btn" class="btn">取消</button>
+        <button type="button" id="modal-save-btn" class="btn btn-primary">保存设置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Auth Modal Dialog -->
+  <div id="modal-auth" class="modal-overlay" style="display: none;">
+    <div class="modal-box" style="max-width: 440px;">
+      <div class="modal-header">
+        <h3 class="modal-title">🔒 输入访问口令</h3>
+        <button id="modal-auth-close-btn" class="modal-close" title="关闭">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="auth-modal-tip">
+          此操作需要执行权限。请输入看板的访问口令以继续。可在“系统设置”中查看或重置口令。
+        </div>
+        <div class="form-group" style="margin-bottom: 0;">
+          <label class="form-label" for="input-auth-password">访问口令</label>
+          <div style="position: relative; display: flex; align-items: center;">
+            <input type="password" id="input-auth-password" class="form-input" placeholder="请输入访问口令" autocomplete="current-password" style="padding-right: 38px; font-family: var(--font-mono); font-size: 13.5px;">
+            <button type="button" id="btn-toggle-auth-pwd" title="显示明文口令" style="position: absolute; right: 8px; background: transparent; border: none; cursor: pointer; font-size: 15px; padding: 4px; color: var(--text-muted); line-height: 1;">👁️</button>
+          </div>
+          <div id="auth-error-msg" class="auth-error-banner" style="display: none;"></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="btn-auth-cancel" class="btn">取消</button>
+        <button type="button" id="btn-auth-submit" class="btn btn-primary">验证并登录</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Agent Custom Path Modal Dialog -->
+  <div id="modal-agent-path" class="modal-overlay" style="display: none;">
+    <div class="modal-box" style="max-width: 500px;">
+      <div class="modal-header">
+        <h3 class="modal-title" id="modal-agent-path-title">指定 Agent CLI 路径</h3>
+        <button id="modal-agent-path-close-btn" class="modal-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p style="font-size: 13px; color: var(--text-secondary); margin-bottom: 12px; line-height: 1.5;">
+          为该 Agent 手动指定本地可执行文件或脚本的绝对路径。指定后将优先使用此路径进行调用与版本检测。若留空则恢复默认探测。
+        </p>
+        <div class="form-group">
+          <label class="form-label" for="input-agent-custom-path">可执行文件绝对路径</label>
+          <input type="text" id="input-agent-custom-path" class="form-input" placeholder="例如：C:\Tools\my-agent.exe 或 /usr/local/bin/agent">
+          <div id="agent-path-error-msg" style="color: #dc3545; font-size: 12px; margin-top: 6px; display: none;"></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="btn-agent-path-clear" class="btn">恢复默认</button>
+        <button type="button" id="btn-agent-path-cancel" class="btn">取消</button>
+        <button type="button" id="btn-agent-path-submit" class="btn btn-primary">保存路径</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Winget Install Confirm Modal Dialog -->
+  <div id="modal-agent-install-confirm" class="modal-overlay" style="display: none;">
+    <div class="modal-box" style="max-width: 540px;">
+      <div class="modal-header">
+        <h3 class="modal-title" id="install-confirm-title">⬇️ 确认安装 Agent CLI</h3>
+        <button id="modal-install-confirm-close-btn" class="modal-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p style="font-size: 13px; color: var(--text-secondary); margin-bottom: 12px; line-height: 1.5;">
+          即将调用系统 <code>winget</code> 安装该 Agent。请仔细核对以下即将执行的完整命令：
+        </p>
+        <div class="form-group">
+          <label class="form-label">将要执行的完整命令</label>
+          <pre id="install-confirm-command" class="command-pre" style="white-space: pre-wrap; word-break: break-all; font-size: 12px; max-height: 120px;"></pre>
+        </div>
+        <div style="margin-top: 10px; padding: 10px 12px; background-color: rgba(245, 158, 11, 0.1); border-left: 3px solid #f59e0b; border-radius: 3px; font-size: 12px; color: #b45309; line-height: 1.5;">
+          ⚠️ <strong>安全提示</strong>：该命令将在您的系统上以当前用户权限执行并从官方包管理器拉取软件包。包名严格由看板注册表白名单决定，每次执行均需您显式授权。
+        </div>
+        <div id="install-confirm-error-msg" style="color: #dc3545; font-size: 12px; margin-top: 8px; display: none;"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="btn-install-confirm-cancel" class="btn">取消</button>
+        <button type="button" id="btn-install-confirm-ok" class="btn btn-primary">确认并安装</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Winget Install Progress Modal Dialog -->
+  <div id="modal-agent-install-progress" class="modal-overlay" style="display: none;">
+    <div class="modal-box" style="max-width: 600px;">
+      <div class="modal-header">
+        <h3 class="modal-title" id="install-progress-title">⏳ 正在安装 Agent CLI</h3>
+        <button id="modal-install-progress-close-btn" class="modal-close" style="display: none;">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="install-progress-header" style="margin-bottom: 10px; font-size: 13px;">
+          <span id="install-status-badge" class="status-badge" style="background: rgba(59, 130, 246, 0.15); color: #2563eb; border: 1px solid rgba(59, 130, 246, 0.3);">⏳ 执行中...</span>
+          <span id="install-progress-info" style="margin-left: 8px; color: var(--text-secondary);">正在通过 winget 执行安装，请耐心等待...</span>
+        </div>
+        <div class="form-group">
+          <label class="form-label" style="display: flex; justify-content: space-between;">
+            <span>执行输出日志</span>
+            <span id="install-exitcode-info" style="font-weight: normal; color: var(--text-muted);"></span>
+          </label>
+          <pre id="install-progress-output" class="command-pre" style="height: 220px; overflow-y: auto; font-size: 11.5px; background: #0f172a; color: #e2e8f0;"></pre>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="btn-install-progress-retry" class="btn" style="display: none;">🔄 重试</button>
+        <button type="button" id="btn-install-progress-close" class="btn btn-primary" style="display: none;">完成并关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Save as Template Modal Dialog -->
+  <div id="modal-template-save" class="modal-overlay" style="display: none;">
+    <div class="modal-box" style="max-width: 520px;">
+      <div class="modal-header">
+        <h3 class="modal-title">💾 保存选定任务为模板</h3>
+        <button id="modal-template-save-close-btn" class="modal-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p style="font-size: 13px; color: var(--text-secondary); margin-bottom: 12px; line-height: 1.5;">
+          将当前选中的 <strong id="template-save-selected-count">0</strong> 个任务保存为可复用的任务链模板。模板将沉淀各任务的执行参数、阶段数以及选中范围内的上下级拓扑关系（范围外的依赖将自动剔除）。
+        </p>
+        <div class="form-group">
+          <label class="form-label" for="input-template-name">模板名称 <span style="color: #dc3545;">*</span></label>
+          <input type="text" id="input-template-name" class="form-input" placeholder="例如：标准敏捷三阶段开发链">
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="input-template-desc">模板描述</label>
+          <textarea id="input-template-desc" class="form-input" rows="2" placeholder="简要说明本模板的使用场景和注意事项（可选）"></textarea>
+        </div>
+        <div class="form-group">
+          <label class="checkbox-label" style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+            <input type="checkbox" id="check-template-include-docs">
+            <span style="font-size: 13px;">同时包含任务单正文作为默认模板</span>
+          </label>
+          <span class="form-hint">勾选后，若现有任务单存在，将把其正文内容沉淀进模板中供生成时直接复用。</span>
+        </div>
+        <div id="template-save-error-msg" style="color: #dc3545; font-size: 12px; margin-top: 6px; display: none;"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="btn-template-save-cancel" class="btn">取消</button>
+        <button type="button" id="btn-template-save-submit" class="btn btn-primary">保存模板</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Template Library Modal Dialog -->
+  <div id="modal-template-list" class="modal-overlay" style="display: none;">
+    <div class="modal-box" style="max-width: 760px; max-height: 85vh; display: flex; flex-direction: column;">
+      <div class="modal-header">
+        <h3 class="modal-title">📋 任务链模板库</h3>
+        <button id="modal-template-list-close-btn" class="modal-close">&times;</button>
+      </div>
+      <div class="modal-body" style="flex: 1; overflow-y: auto; padding-right: 8px;">
+        <div id="template-list-loading" style="text-align: center; padding: 24px; color: var(--text-secondary);">
+          ⏳ 正在加载模板列表...
+        </div>
+        <div id="template-list-empty" style="text-align: center; padding: 32px 16px; color: var(--text-muted); display: none;">
+          <div style="font-size: 32px; margin-bottom: 8px;">📑</div>
+          <div style="font-weight: 600; font-size: 14px;">暂无任务链模板</div>
+          <div style="font-size: 12.5px; margin-top: 4px;">在编排画布上选中一张或多张卡片后，点击“💾 保存为模板”即可沉淀第一套模板。</div>
+        </div>
+        <div id="template-cards-container" class="template-cards-grid" style="display: flex; flex-direction: column; gap: 12px;"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="btn-template-list-close" class="btn">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Instantiate Template Modal Dialog -->
+  <div id="modal-template-instantiate" class="modal-overlay" style="display: none;">
+    <div class="modal-box" style="max-width: 620px;">
+      <div class="modal-header">
+        <h3 class="modal-title" id="instantiate-title">🚀 从模板生成新任务链</h3>
+        <button id="modal-template-instantiate-close-btn" class="modal-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p style="font-size: 13px; color: var(--text-secondary); margin-bottom: 12px; line-height: 1.5;">
+          即将根据模板 <strong id="instantiate-template-name">-</strong> 生成 <strong id="instantiate-task-count">0</strong> 张新任务卡片并自动恢复层级连线。请指定唯一的批次前缀：
+        </p>
+        <div class="form-group">
+          <label class="form-label" for="input-instantiate-prefix">批次前缀 <span style="color: #dc3545;">*</span></label>
+          <input type="text" id="input-instantiate-prefix" class="form-input" placeholder="例如：feat-auth-20261114">
+          <span class="form-hint">仅限字母、数字、中划线和下划线。生成卡片 ID 格式为 <code>[前缀]-01</code>、<code>[前缀]-02</code>...</span>
+        </div>
+        <div class="form-group" style="margin-top: 14px;">
+          <label class="form-label">将要生成的文件清单预览</label>
+          <div id="instantiate-preview-box" style="border: 1px solid var(--border-color); border-radius: 4px; padding: 10px; max-height: 160px; overflow-y: auto; background: var(--bg-hover); font-size: 11.5px; font-family: monospace;">
+            <div style="color: var(--text-muted);">请输入合法前缀查看生成文件列表...</div>
+          </div>
+          <div id="instantiate-conflict-alert" style="display: none; margin-top: 8px; padding: 8px 12px; background: rgba(220, 53, 69, 0.1); border-left: 3px solid #dc3545; border-radius: 3px; font-size: 12px; color: #dc3545;">
+            ⚠️ 检测到文件已存在冲突，为防止误覆盖无法生成！
+          </div>
+        </div>
+        <div id="instantiate-error-msg" style="color: #dc3545; font-size: 12px; margin-top: 6px; display: none;"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="btn-instantiate-cancel" class="btn">取消</button>
+        <button type="button" id="btn-instantiate-submit" class="btn btn-primary" disabled>确认生成新任务</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Tag Management Modal -->
+  <div id="modal-tag-manage" class="modal-overlay" style="display: none;">
+    <div class="modal-box" style="max-width: 650px;">
+      <div class="modal-header">
+        <h3 class="modal-title">🏷️ 标签全局管理</h3>
+        <button id="modal-tag-manage-close-btn" class="modal-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p style="font-size: 12px; color: var(--text-secondary); margin-bottom: 12px;">
+          在此可以全局重命名、合并或删除标签。修改将直接同步更新工作目录 <code>.state/tags.json</code> 中所有关联卡片。
+        </p>
+        <div id="tag-manage-table-wrap" style="max-height: 350px; overflow-y: auto; border: 1px solid var(--border-color); border-radius: 6px;">
+          <table class="tag-manage-table" style="width: 100%; border-collapse: collapse; font-size: 13px;">
+            <thead>
+              <tr style="background: var(--bg-hover); text-align: left; border-bottom: 1px solid var(--border-color);">
+                <th style="padding: 8px 12px;">标签名称</th>
+                <th style="padding: 8px 12px; width: 90px; text-align: center;">关联任务</th>
+                <th style="padding: 8px 12px; width: 220px; text-align: right;">操作</th>
+              </tr>
+            </thead>
+            <tbody id="tag-manage-tbody">
+              <!-- 动态渲染 -->
+            </tbody>
+          </table>
+        </div>
+        <div id="tag-manage-empty" style="display: none; text-align: center; padding: 24px; color: var(--text-muted); font-size: 13px;">
+          当前没有已创建的标签
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="btn-tag-manage-close" class="btn">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Historical Task Search & Duplicate Modal -->
+  <div id="modal-history-tasks" class="modal-overlay" style="display: none;">
+    <div class="modal-box" style="max-width: 920px; max-height: 90vh; display: flex; flex-direction: column;">
+      <div class="modal-header">
+        <h3 class="modal-title">📋 历史卡片检索与快速新建</h3>
+        <button id="modal-history-tasks-close-btn" class="modal-close">&times;</button>
+      </div>
+      <div class="modal-body" style="flex: 1; overflow-y: auto; padding: 16px;">
+        <!-- Filter bar -->
+        <div class="history-filter-bar" style="display: flex; gap: 10px; margin-bottom: 14px; flex-wrap: wrap;">
+          <div class="search-input-wrap" style="flex: 1; min-width: 180px;">
+            <span class="search-icon">🔍</span>
+            <input type="text" id="history-filter-q" class="search-input" placeholder="搜索历史卡片标题或 ID...">
+          </div>
+          <select id="history-filter-tag" class="select-ctrl" style="min-width: 130px;">
+            <option value="">全部标签</option>
+          </select>
+          <select id="history-filter-status" class="select-ctrl" style="min-width: 120px;">
+            <option value="">全部状态</option>
+            <option value="Completed">已完成</option>
+            <option value="Running">执行中</option>
+            <option value="Waiting">等待中</option>
+            <option value="Blocked">已阻塞</option>
+            <option value="Stale">已停滞</option>
+            <option value="Stopped">已停止</option>
+          </select>
+          <button type="button" id="btn-history-refresh" class="btn btn-sm">🔄 刷新</button>
+        </div>
+
+        <!-- Split Grid: Left is task list, Right is duplication form -->
+        <div class="history-split-layout">
+          <!-- Left Column: Task list -->
+          <div class="history-task-list-col">
+            <div class="history-col-title">历史卡片列表 (<span id="history-task-count">0</span>)</div>
+            <div id="history-task-list" class="history-items-container">
+              <!-- 动态加载历史卡片 -->
+            </div>
+          </div>
+
+          <!-- Right Column: Detail & Duplicate Panel -->
+          <div class="history-task-detail-col">
+            <div id="history-empty-prompt" style="padding: 40px 20px; text-align: center; color: var(--text-muted); font-size: 13px;">
+              👈 请在左侧列表中选择一张卡片查看详情或复制
+            </div>
+            <div id="history-duplicate-form" style="display: none;">
+              <div class="history-col-title" style="display: flex; justify-content: space-between; align-items: center;">
+                <span>✨ 复制为新卡片</span>
+                <span id="history-source-badge" class="badge-source">来自: -</span>
+              </div>
+              <div class="form-group" style="margin-bottom: 10px;">
+                <label class="form-label" for="history-new-id">新任务 ID <span style="color: #dc3545;">*</span></label>
+                <div style="display: flex; gap: 6px;">
+                  <input type="text" id="history-new-id" class="form-input" placeholder="例如：feat-auth-v2" style="font-family: monospace;">
+                  <button type="button" id="btn-history-gen-id" class="btn btn-sm" title="生成安全随机ID">🎲 随机</button>
+                </div>
+                <span class="form-hint">仅限字母、数字、中划线和下划线，禁止重复与路径穿越。</span>
+              </div>
+              <div class="form-group" style="margin-bottom: 10px;">
+                <label class="form-label" for="history-new-title">任务标题 <span style="color: #dc3545;">*</span></label>
+                <input type="text" id="history-new-title" class="form-input">
+              </div>
+              <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px;">
+                <div class="form-group">
+                  <label class="form-label" for="history-new-agent">执行 Agent</label>
+                  <select id="history-new-agent" class="select-ctrl" style="width: 100%;">
+                    <option value="custom-agent">custom-agent</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label class="form-label" for="history-new-tags">卡片标签 (逗号分隔)</label>
+                  <input type="text" id="history-new-tags" class="form-input" placeholder="如：ui, login, v2">
+                </div>
+              </div>
+              <div class="form-group" style="margin-bottom: 10px;">
+                <label class="form-label" for="history-new-task-content">任务单内容 (Markdown)</label>
+                <textarea id="history-new-task-content" class="form-input" rows="6" style="font-family: monospace; font-size: 12px;"></textarea>
+              </div>
+              <div id="history-duplicate-error" style="color: #dc3545; font-size: 12px; margin-bottom: 10px; display: none;"></div>
+              <div style="text-align: right;">
+                <button type="button" id="btn-history-submit-duplicate" class="btn btn-primary">🚀 确认创建新卡片</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="btn-history-tasks-close" class="btn">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="js/app.js?v=20261116-proxy"></script>
+</body>
+</html>

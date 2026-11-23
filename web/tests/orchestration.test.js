@@ -1,0 +1,327 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { TaskMonitor, tokenizeCommandLine } from '../lib/task-monitor.js';
+import { argsToCommandLineText } from '../lib/agent-params.js';
+import { writeTaskCommandFile } from '../lib/command-writer.js';
+import { TaskRuns } from '../lib/task-runs.js';
+import { TaskContractStore } from '../lib/task-contract-store.js';
+import { TemplateStore } from '../lib/template-store.js';
+import { LayoutStore } from '../lib/layout-store.js';
+import { ChainStore } from '../lib/chain-store.js';
+import { buildTaskGraph, assertAcyclicGraph } from '../lib/task-graph.js';
+import { assertParameterSchema, validateParameters, checkOutputDocument } from '../lib/parameter-contract.js';
+import { safeExec, ConcurrencyQueue } from '../lib/safe-exec.js';
+import { createServer } from '../server.js';
+
+const caseRoot = path.resolve(import.meta.dirname, '../../.verification/orchestration/cases');
+fs.mkdirSync(caseRoot, { recursive: true });
+function fixture(t, execute = async () => ({ exitCode: 0 }), extra = {}) {
+  const dir = fs.mkdtempSync(path.join(caseRoot, 'case-'));
+  fs.mkdirSync(path.join(dir, 'tasks'));
+  const settings = { workDirectory: dir, taskSubdirectory: 'tasks', maxConcurrentTasks: 1, ...extra };
+  const layout = new LayoutStore(), chains = new ChainStore();
+  const monitor = new TaskMonitor(() => settings, null, () => chains.load(dir), null, { layoutStore: layout, safeExecFn: execute });
+  t.after(() => { monitor.stop(); fs.rmSync(dir, { force: true, recursive: true }); });
+  function card(id, overrides = {}, content = '') {
+    const value = { schema: 1, id, title: id, source: 'codex', taskDoc: `tasks/${id}.md`, feedbackDoc: `tasks/${id}.feedback.md`,
+      doneMarker: `DONE-${id}`, autoStart: false, ...overrides };
+    fs.writeFileSync(path.join(dir, 'tasks', `${id}.json`), JSON.stringify(value));
+    fs.writeFileSync(path.join(dir, 'tasks', `${id}.feedback.md`), content);
+    return value;
+  }
+  const output = (id, parameters, version) => fs.writeFileSync(path.join(dir, 'tasks', `${id}.output.json`), JSON.stringify({ schema: 1, taskId: id, parameters, ...(version ? { version } : {}) }));
+  const done = id => fs.appendFileSync(path.join(dir, 'tasks', `${id}.feedback.md`), `\nDONE-${id}\n`);
+  return { dir, settings, monitor, card, output, done, layout, chains };
+}
+async function eventually(predicate) {
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) { if (await predicate()) return; await new Promise(resolve => setTimeout(resolve, 15)); }
+  assert.fail('预期状态未在 5 秒内出现');
+}
+
+test('one effective graph merges aliases and chain edges, canonicalizes IDs and applies canvas overrides', () => {
+  const cards = [{ id: 'A' }, { id: 'B' }, { id: 'C', dependsOn: ['a'], parentIds: ['B'] }];
+  const chains = [{ links: [{ from: 'a', to: 'c', passParameters: false }] }];
+  const graph = buildTaskGraph(cards, chains);
+  assert.deepEqual(graph.parentsMap.C, ['A', 'B']);
+  assert.equal(graph.links.find(l => l.from === 'A').passParameters, false);
+  assert.equal(graph.order.at(-1), 'C');
+  const overridden = buildTaskGraph(cards, chains, { parents: { c: [] } });
+  assert.deepEqual(overridden.parentsMap.C, []);
+  assert.throws(() => assertAcyclicGraph(buildTaskGraph(cards, chains, { parents: { A: ['C'] } })), /循环/);
+});
+
+test('Schema rejects unsupported rules and checks nested objects, arrays, required fields and output versions', () => {
+  const schema = { type: 'object', required: ['items'], properties: { items: { type: 'array', minItems: 1, items: { type: 'object', required: ['id'], properties: { id: { type: 'integer', minimum: 1 } } } } }, additionalProperties: false };
+  assert.doesNotThrow(() => assertParameterSchema(schema));
+  assert.equal(validateParameters({ items: [{ id: 1 }] }, schema).length, 0);
+  assert.ok(validateParameters({ items: [{ id: 'bad' }], extra: true }, schema).length >= 2);
+  assert.throws(() => assertParameterSchema({ patternProperties: {} }), /不支持/);
+  assert.equal(validateParameters({ b: 2, a: 1 }, { const: { a: 1, b: 2 } }).length, 0);
+  assert.ok(checkOutputDocument({ readable: true, value: { schema: 1, taskId: 42, version: 'v2', parameters: {} } }, { id: 'A', parameterVersion: 'v1' }).length >= 2);
+});
+
+test('command serialization preserves quotes, empty arguments and Windows paths', () => {
+  const args = ['', 'with spaces', 'say "hello"', 'C:\\my files\\', 'model_reasoning_effort="high"'];
+  assert.deepEqual(tokenizeCommandLine(argsToCommandLineText('node', args)), ['node', ...args]);
+  assert.throws(() => tokenizeCommandLine('node "unfinished'), /未闭合/);
+});
+
+test('real Node processes complete a parallel fan-in pipeline using per-run input snapshots', async t => {
+  const f = fixture(t, safeExec, { maxConcurrentTasks: 2 });
+  const script = path.join(f.dir, 'step.mjs');
+  fs.writeFileSync(script, `import fs from 'node:fs';
+const id = process.argv[2];
+const input = JSON.parse(fs.readFileSync(process.env.AGENT_TASK_INPUT, 'utf8'));
+if (id === 'C' && (input.inputParameters.A.value !== 1 || input.inputParameters.B.value !== 1)) process.exit(3);
+fs.writeFileSync('tasks/' + id + '.output.json', JSON.stringify({schema:1, taskId:id, runId:process.env.AGENT_TASK_RUN_ID, version:'v1', parameters:{value:1}}));
+fs.appendFileSync('tasks/' + id + '.feedback.md', '\\nDONE-' + id + '\\n');`);
+  for (const id of ['A', 'B', 'C']) {
+    f.card(id, { parameterVersion: 'v1', ...(id === 'C' ? { dependsOn: ['A', 'B'], autoTrigger: true, inputSchema: { type: 'object', required: ['A', 'B'] } } : {}) });
+    writeTaskCommandFile(f.dir, id, { commandLineText: argsToCommandLineText(process.execPath, [script, id]), autoTrigger: id === 'C' });
+  }
+  await f.monitor.refresh(); await f.monitor.startTasks(['A', 'B']);
+  await eventually(async () => { await f.monitor.refresh(); return f.monitor.findEntry('C').state.lastStatus === 'Completed'; });
+  for (const id of ['A', 'B', 'C']) {
+    const run = f.monitor.runs.latest(f.dir, id);
+    assert.equal(run.status, 'Completed'); assert.equal(run.exitCode, 0); assert.ok(run.pid);
+  }
+  assert.equal(f.monitor.runs.history(f.dir, 'C').length, 1);
+});
+
+for (const source of ['dependsOn', 'parentIds', 'chain', 'canvas']) {
+  test(`${source}: fan-in starts only after every parent succeeds and supplies valid parameters`, async t => {
+    const calls = [];
+    const f = fixture(t, async (_command, _args, options) => { calls.push(JSON.parse(fs.readFileSync(options.env.AGENT_TASK_INPUT))); return { exitCode: 0 }; });
+    f.card('Z', { autoStart: true }, 'DONE-Z'); f.card('Y', { autoStart: true });
+    const fields = ['dependsOn', 'parentIds'].includes(source) ? { [source]: ['z', 'y'] } : {};
+    f.card('A', { ...fields, autoTrigger: true, inputSchema: { type: 'object', required: ['Z', 'Y'] } });
+    if (source === 'chain') f.chains.save(f.dir, [{ id: 'flow', taskIds: ['Z', 'Y', 'A'], links: [{ from: 'Z', to: 'A' }, { from: 'Y', to: 'A' }] }]);
+    if (source === 'canvas') f.layout.save(f.dir, { parents: { A: ['Z', 'Y'] } });
+    f.output('Z', { value: 1 });
+    await f.monitor.refresh(); assert.equal(calls.length, 0);
+    f.done('Y'); await f.monitor.refresh(); assert.equal(calls.length, 0);
+    assert.ok(f.monitor.findEntry('A').parameterErrors.length);
+    f.output('Y', { value: 2 }); await f.monitor.refresh();
+    await eventually(() => calls.length === 1);
+    assert.deepEqual(calls[0].inputParameters, { Z: { value: 1 }, Y: { value: 2 } });
+    await f.monitor.refresh(); assert.equal(calls.length, 1);
+    assert.equal(fs.readFileSync(path.join(f.dir, 'tasks/A.feedback.md'), 'utf8'), '');
+  });
+}
+
+test('parameter validation and version mismatch block custom command launch until corrected', async t => {
+  let count = 0;
+  const f = fixture(t, async () => { count++; return { exitCode: 0 }; });
+  f.card('P', { autoStart: true, outputSchema: { type: 'object', required: ['count'], properties: { count: { type: 'integer' } } } }, 'DONE-P');
+  f.card('C', { dependsOn: ['P'], autoTrigger: true, inputVersions: { P: 'v1' } });
+  f.output('P', { count: 'wrong' }, 'v1'); await f.monitor.refresh(); assert.equal(count, 0);
+  f.output('P', { count: 2 }, 'v2'); await f.monitor.refresh(); assert.equal(count, 0);
+  f.output('P', { count: 2 }, 'v1'); await f.monitor.refresh(); await eventually(() => count === 1);
+});
+
+test('order-only edges do not require or pass parameters', async t => {
+  let input;
+  const f = fixture(t, async (_cmd, _args, options) => { input = JSON.parse(fs.readFileSync(options.env.AGENT_TASK_INPUT)); return { exitCode: 0 }; });
+  f.card('P', { autoStart: true }, 'DONE-P'); f.card('C', { autoTrigger: true });
+  f.chains.save(f.dir, [{ id: 'flow', taskIds: ['P', 'C'], links: [{ from: 'P', to: 'C', passParameters: false }] }]);
+  await f.monitor.refresh(); await eventually(() => input);
+  assert.deepEqual(input.inputParameters, {});
+});
+
+test('manual batch start remains armed while dependencies are incomplete and duplicate clicks do not spawn twice', async t => {
+  let count = 0;
+  const f = fixture(t, async () => { count++; return { exitCode: 0 }; });
+  f.card('P', { autoStart: true }); f.card('C', { dependsOn: ['P'] });
+  await f.monitor.refresh(); await f.monitor.startTasks(['C', 'C']); assert.equal(count, 0);
+  f.output('P', {}); f.done('P'); await f.monitor.refresh(); await eventually(() => count === 1);
+  await Promise.all([f.monitor.startTask('C'), f.monitor.startTask('C')]);
+  assert.equal(count, 1);
+});
+
+test('queue limits concurrency, cancels queued work and aborts the active process', async t => {
+  const calls = [];
+  const f = fixture(t, (_cmd, _args, options) => new Promise(resolve => {
+    calls.push(options); options.onSpawn({ pid: null });
+    options.signal.addEventListener('abort', () => resolve({ exitCode: null, aborted: true }), { once: true });
+  }));
+  f.card('A'); f.card('B'); await f.monitor.refresh(); await f.monitor.startTasks(['A', 'B']);
+  assert.equal(calls.length, 1);
+  assert.equal(f.monitor.runs.latest(f.dir, 'B').status, 'Queued');
+  await f.monitor.stopTask('B'); await f.monitor.stopTask('A');
+  await eventually(() => f.monitor.runs.latest(f.dir, 'A').status === 'Cancelled');
+  assert.equal(calls[0].signal.aborted, true); assert.equal(calls.length, 1);
+});
+
+test('failed attempts retry within the configured limit and never reuse an old completion marker', async t => {
+  let count = 0, f;
+  const inputs = [];
+  f = fixture(t, async (_command, _args, options) => { inputs.push(options.env.AGENT_TASK_INPUT); count++; if (count === 1) return { exitCode: 1 }; return { exitCode: 0 }; });
+  f.card('A', { maxRetries: 1, retryDelaySeconds: 0 }, 'DONE-A');
+  await f.monitor.refresh(); await f.monitor.startTask('A');
+  await eventually(() => f.monitor.runs.latest(f.dir, 'A')?.status === 'AwaitingCompletion');
+  await f.monitor.refresh(); assert.notEqual(f.monitor.findEntry('A').state.lastStatus, 'Completed');
+  fs.appendFileSync(path.join(f.dir, 'tasks/A.feedback.md'), '\nPROGRESS: retry working\n');
+  await f.monitor.refresh(); assert.notEqual(f.monitor.findEntry('A').state.lastStatus, 'Completed');
+  f.done('A'); await f.monitor.refresh();
+  assert.equal(f.monitor.runs.latest(f.dir, 'A').status, 'Completed');
+  assert.equal(count, 2); assert.equal(f.monitor.runs.latest(f.dir, 'A').attempts.length, 2);
+  assert.notEqual(inputs[0], inputs[1]);
+  for (const input of inputs) assert.ok(fs.existsSync(input));
+});
+
+test('generated saved commands receive the current input and output contract without changing the document', async t => {
+  const calls = [];
+  const f = fixture(t, async (_command, args) => { calls.push(args); return { exitCode: 0 }; });
+  f.card('A', { parameterVersion: 'v3', outputSchema: { type: 'object', required: ['result'] } });
+  const saved = writeTaskCommandFile(f.dir, 'A', { agent: 'codex', model: 'test-model', taskDocRel: 'tasks/A.md', feedbackDocRel: 'tasks/A.feedback.md' });
+  const before = fs.readFileSync(saved.filePath, 'utf8');
+  await f.monitor.refresh(); await f.monitor.startTask('A'); await eventually(() => calls.length === 1);
+  const run = f.monitor.runs.latest(f.dir, 'A');
+  assert.ok(calls[0].at(-1).includes(run.inputFile));
+  assert.ok(calls[0].at(-1).includes(run.runId));
+  assert.ok(calls[0].at(-1).includes('"version":"v3"'));
+  assert.ok(calls[0].at(-1).includes('"required":["result"]'));
+  assert.ok(calls[0].includes('test-model'));
+  assert.equal(fs.readFileSync(saved.filePath, 'utf8'), before);
+});
+
+test('template instantiation preserves contracts and retries with remapped upstream IDs', async t => {
+  const f = fixture(t);
+  const templates = new TemplateStore();
+  const template = templates.create(f.dir, { name: 'parameter pipeline', selectedTasks: [
+    { id: 'A', parameterVersion: 'v1', outputSchema: { type: 'object', required: ['value'] } },
+    { id: 'B', inputSchema: { type: 'object', required: ['A'], properties: { A: { type: 'object' } } }, inputVersions: { A: 'v1' },
+      requireInputParameters: true, maxRetries: 2, retryDelaySeconds: 0 }
+  ], parentsMap: { B: ['A'] } });
+  templates.instantiate(f.dir, template.id, 'copy', 'tasks', f.layout);
+  await f.monitor.refresh();
+  const producer = f.monitor.findEntry('copy-01').card, consumer = f.monitor.findEntry('copy-02').card;
+  assert.equal(producer.parameterVersion, 'v1');
+  assert.deepEqual(producer.outputSchema.required, ['value']);
+  assert.deepEqual(consumer.inputSchema.required, ['copy-01']);
+  assert.deepEqual(consumer.inputVersions, { 'copy-01': 'v1' });
+  assert.equal(consumer.autoTrigger, true); assert.equal(consumer.autoStart, false);
+  assert.equal(consumer.maxRetries, 2); assert.equal(consumer.retryDelaySeconds, 0);
+});
+
+test('nonzero process exit cannot unlock downstream work even if Agent wrote DONE', async t => {
+  let f;
+  f = fixture(t, async () => { f.done('A'); return { exitCode: 1 }; });
+  f.card('A'); f.card('B', { parentIds: ['A'], autoTrigger: true });
+  await f.monitor.refresh(); await f.monitor.startTask('A');
+  await eventually(() => f.monitor.runs.latest(f.dir, 'A')?.status === 'Failed');
+  const snapshot = await f.monitor.refresh();
+  assert.equal(snapshot.tasks.find(task => task.id === 'A').status, 'Blocked');
+  assert.equal(f.monitor.runs.latest(f.dir, 'B'), null);
+});
+
+test('completion markers inside a code fence opened before launch cannot complete a run', async t => {
+  const f = fixture(t);
+  f.card('A', {}, '```text\n'); await f.monitor.refresh(); await f.monitor.startTask('A');
+  await eventually(() => f.monitor.runs.latest(f.dir, 'A')?.status === 'AwaitingCompletion');
+  f.done('A'); await f.monitor.refresh(); assert.notEqual(f.monitor.findEntry('A').state.lastStatus, 'Completed');
+  fs.appendFileSync(path.join(f.dir, 'tasks/A.feedback.md'), '\n```\n'); f.done('A');
+  await f.monitor.refresh(); assert.equal(f.monitor.findEntry('A').state.lastStatus, 'Completed');
+});
+
+test('restart restores queued work and marks in-flight work interrupted without replay', async t => {
+  const f = fixture(t);
+  f.card('A'); f.card('B'); await f.monitor.refresh();
+  const runs = new TaskRuns({ execute: async () => ({ exitCode: 0 }), ready: () => null });
+  const a = runs.enqueue(f.dir, 'A', { fingerprint: f.monitor.findEntry('A').fingerprint });
+  a.status = 'Running'; a.attempt = 1; runs.save(a);
+  runs.enqueue(f.dir, 'B', { fingerprint: f.monitor.findEntry('B').fingerprint });
+  f.monitor.runs = new TaskRuns({ execute: async () => ({ exitCode: 0 }), ready: () => null });
+  await f.monitor.refresh();
+  assert.equal(f.monitor.runs.latest(f.dir, 'A').status, 'Interrupted');
+  await eventually(() => f.monitor.runs.latest(f.dir, 'B').status === 'AwaitingCompletion');
+  assert.equal(f.monitor.runs.latest(f.dir, 'A').attempt, 1);
+});
+
+test('restart after queue persistence consumes the saved start intent exactly once', async t => {
+  const f = fixture(t);
+  f.card('A'); await f.monitor.refresh();
+  const entry = f.monitor.findEntry('A');
+  entry.state.started = true; entry.state.executionRequested = true; entry.state.executionRequestId = 'request-before-crash';
+  f.monitor.saveState(entry, f.dir);
+  const run = f.monitor.runs.enqueue(f.dir, 'A', { fingerprint: entry.fingerprint, requestId: entry.state.executionRequestId });
+  f.monitor.stop();
+  let calls = 0;
+  const restored = new TaskMonitor(() => f.settings, null, () => [], null, { safeExecFn: async () => { calls++; return { exitCode: 0 }; } });
+  try {
+    await restored.refresh();
+    await eventually(() => restored.runs.latest(f.dir, 'A')?.status === 'AwaitingCompletion');
+    f.done('A'); await restored.refresh(); await restored.refresh();
+    assert.equal(restored.findEntry('A').state.lastStatus, 'Completed');
+    assert.equal(restored.findEntry('A').state.executionRequested, false);
+    assert.equal(restored.runs.latest(f.dir, 'A').runId, run.runId);
+    assert.equal(restored.runs.history(f.dir, 'A').length, 1); assert.equal(calls, 1);
+  } finally { restored.stop(); }
+});
+
+test('AbortSignal terminates a real Node child and a cancelled queue waiter never executes', async () => {
+  const controller = new AbortController();
+  let pid;
+  const execution = safeExec(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    whitelist: [process.execPath], timeout: 5000, signal: controller.signal,
+    onSpawn: processInfo => { pid = processInfo.pid; controller.abort(); }
+  });
+  const result = await execution;
+  assert.equal(result.aborted, true); assert.ok(pid);
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  const queue = new ConcurrencyQueue(1); await queue.acquire();
+  const cancel = new AbortController(); const pending = queue.acquire(cancel.signal); cancel.abort();
+  await assert.rejects(pending, { name: 'AbortError' }); queue.release();
+  assert.equal(queue.activeCount, 0);
+});
+
+test('HTTP contract edits preserve cards and merged graph cycles are rejected before saving', async t => {
+  const f = fixture(t);
+  f.card('A'); f.card('B', { parentIds: ['A'] });
+  const original = fs.readFileSync(path.join(f.dir, 'tasks/B.json'), 'utf8');
+  const app = createServer({ port: 0, workDir: f.dir, dataDir: path.join(f.dir, '.state/data'), safeExecFn: async () => ({ exitCode: 0 }) });
+  await app.startPromise; t.after(() => app.close());
+  const base = `http://127.0.0.1:${app.server.address().port}`;
+  const auth = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: app.settingsStore.load().accessPassword }) });
+  assert.equal(auth.status, 200);
+  const headers = { 'Content-Type': 'application/json', Cookie: auth.headers.get('set-cookie').split(';')[0] };
+  const contract = await fetch(`${base}/api/tasks/B/contract`, { method: 'PUT', headers, body: JSON.stringify({ inputSchema: { type: 'object', required: ['A'] }, parameterVersion: 'v1', maxRetries: 1 }) });
+  assert.equal(contract.status, 200);
+  assert.equal(fs.readFileSync(path.join(f.dir, 'tasks/B.json'), 'utf8'), original);
+  assert.equal(new TaskContractStore().load(f.dir).b.parameterVersion, 'v1');
+  const invalid = await fetch(`${base}/api/tasks/B/contract`, { method: 'PUT', headers, body: JSON.stringify({ outputSchema: { pattern: 'unsupported' } }) });
+  assert.equal(invalid.status, 400);
+  const cycle = await fetch(`${base}/api/chains`, { method: 'POST', headers, body: JSON.stringify({ chains: [{ id: 'cycle', links: [{ from: 'B', to: 'A' }] }] }) });
+  assert.equal(cycle.status, 400);
+  assert.deepEqual(new ChainStore().load(f.dir), []);
+  const layout = await fetch(`${base}/api/layout`).then(response => response.json());
+  assert.deepEqual(layout.parentsMap.B, ['A']);
+});
+
+test('codex command with legacy or invalid -a / --ask-for-approval flag strips -a and normalizes tokens', async t => {
+  const calls = [];
+  const f = fixture(t, async (cmd, args) => { calls.push({ cmd, args }); return { exitCode: 0 }; });
+  f.card('C');
+  const taskSubdir = path.join(f.dir, 'tasks');
+  fs.writeFileSync(path.join(taskSubdir, 'C.command.txt'),
+    '【命令】\n' +
+    'codex exec --model gpt-6.1-sol -c model_reasoning_effort="high" -s danger-full-access -a never -C ' + f.dir + ' "tasks/C.md"\n\n' +
+    '【前置条件】\n- 工作目录: ' + f.dir + '\n\n【返回值】\n待执行结束后补充\n',
+    'utf8'
+  );
+  await f.monitor.refresh();
+  await f.monitor.startTask('C');
+  await eventually(() => calls.length === 1);
+  const args = calls[0].args;
+  assert.equal(calls[0].cmd, 'codex');
+  assert.equal(args.includes('-a'), false);
+  assert.equal(args.includes('never'), false);
+  assert.equal(args.includes('--ask-for-approval'), false);
+  assert.equal(args.includes('-s'), true);
+  assert.equal(args.includes('danger-full-access'), true);
+  assert.equal(args.includes('--skip-git-repo-check'), true);
+});
+

@@ -1,0 +1,1131 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import EventEmitter from 'node:events';
+import { parseCard } from './card-parser.js';
+import { evaluateTask } from './task-evaluator.js';
+import { parseFeedback } from './feedback-parser.js';
+import { readTaskCommandFile, buildTaskPrompt } from './command-writer.js';
+import { buildCommand, resolveEffectiveSettings, getAgentParamMapping } from './agent-params.js';
+import { buildTaskGraph } from './task-graph.js';
+import { validateParameters, checkOutputDocument } from './parameter-contract.js';
+import { TaskRuns, ACTIVE_RUN_STATUSES, RUN_LABELS } from './task-runs.js';
+import { writeJsonAtomic } from './state-files.js';
+import { feedbackBaseline, readRunFeedback } from './run-feedback.js';
+import { TaskContractStore, normalizeContract } from './task-contract-store.js';
+import { ConcurrencyQueue } from './safe-exec.js';
+import { buildProxyEnv } from './settings-store.js';
+
+const STATUS_MAP = {
+  0: 'Waiting',
+  1: 'Running',
+  2: 'Stale',
+  3: 'Completed',
+  4: 'Blocked',
+  5: 'TimedOut',
+  6: 'Stopped',
+  7: 'Invalid'
+};
+
+const STATUS_TO_INT = {
+  Waiting: 0,
+  Running: 1,
+  Stale: 2,
+  Completed: 3,
+  Blocked: 4,
+  TimedOut: 5,
+  Stopped: 6,
+  Invalid: 7
+};
+
+const MAX_FEEDBACK_BYTES = 5 * 1024 * 1024; // 5 MB
+const TAIL_BYTES = 1 * 1024 * 1024; // 1 MB
+const MAX_PARAMETER_BYTES = 1 * 1024 * 1024;
+
+export function tokenizeCommandLine(command) {
+  if (typeof command !== 'string' || !command.trim()) return [];
+  const result = [];
+  let token = '', quote = null, started = false;
+  for (let i = 0; i < command.length; i++) {
+    const char = command[i];
+    if (char === '\\' && quote !== "'") {
+      let count = 1;
+      while (command[i + count] === '\\') count++;
+      if (command[i + count] === '"') {
+        token += '\\'.repeat(Math.floor(count / 2));
+        if (count % 2) token += '"';
+        else quote = quote === '"' ? null : '"';
+        i += count; started = true; continue;
+      }
+      token += '\\'.repeat(count); i += count - 1; started = true; continue;
+    }
+    if ((char === '"' || char === "'") && (!quote || char === quote)) {
+      quote = quote ? null : char; started = true;
+    } else if (/\s/.test(char) && !quote) {
+      if (started) { result.push(token); token = ''; started = false; }
+    } else { token += char; started = true; }
+  }
+  if (quote) throw new Error('执行命令包含未闭合的引号');
+  if (started) result.push(token);
+  return result;
+}
+
+export class TaskMonitor extends EventEmitter {
+  constructor(getSettings, notifier = null, getChains = () => [], tagStore = null, options = {}) {
+    super();
+    this.getSettings = getSettings;
+    this.notifier = notifier;
+    this.getChains = getChains;
+    this.tagStore = tagStore;
+    this.layoutStore = options.layoutStore || null;
+    this.safeExecFn = options.safeExecFn || null;
+    this.contractStore = options.contractStore || new TaskContractStore();
+    this.taskExecStore = options.taskExecStore || null;
+    this.processQueue = new ConcurrencyQueue(32);
+    this.entries = new Map(); // id -> entry
+    this.currentSnapshot = null;
+    this.timer = null;
+    this.watcher = null;
+    this.docsWatcher = null;
+    this.isScanning = false;
+    this.scanPending = false;
+    this.graph = buildTaskGraph();
+    this.closed = false;
+    this.runs = new TaskRuns({
+      execute: (run, hooks) => this.executeRun(run, hooks),
+      ready: run => this.executionReady(run),
+      concurrency: () => this.getSettings().maxConcurrentTasks || 5,
+      changed: () => {
+        if (this.closed) return;
+        clearTimeout(this.runRefreshTimer);
+        this.runRefreshTimer = setTimeout(() => this.refresh().catch(() => {}), 20);
+        this.runRefreshTimer.unref?.();
+      }
+    });
+  }
+
+  start() {
+    this.refresh().catch(() => {});
+    this.setupTimer();
+    this.setupWatcher();
+  }
+
+  stop() {
+    this.closed = true;
+    clearTimeout(this.runRefreshTimer);
+    clearTimeout(this.pendingScanTimer);
+    this.runs.close();
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    if (this.watcher) {
+      try { this.watcher.close(); } catch {}
+      this.watcher = null;
+    }
+    if (this.docsWatcher) {
+      try { this.docsWatcher.close(); } catch {}
+      this.docsWatcher = null;
+    }
+  }
+
+  setupTimer() {
+    if (this.timer) clearInterval(this.timer);
+    const settings = this.getSettings();
+    const intervalMs = Math.max(10, Math.min(600, settings.pollIntervalSeconds || 60)) * 1000;
+    this.timer = setInterval(() => {
+      this.refresh().catch(() => {});
+    }, intervalMs);
+  }
+
+  setupWatcher() {
+    if (this.watcher) {
+      try { this.watcher.close(); } catch {}
+      this.watcher = null;
+    }
+    if (this.docsWatcher) {
+      try { this.docsWatcher.close(); } catch {}
+      this.docsWatcher = null;
+    }
+    const settings = this.getSettings();
+    const tasksDir = path.join(settings.workDirectory, settings.taskSubdirectory || 'tasks');
+    if (fs.existsSync(tasksDir)) {
+      try {
+        let debounceTimer = null;
+        this.watcher = fs.watch(tasksDir, { persistent: false }, () => {
+          if (debounceTimer) clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(() => {
+            if (!this.closed) this.refresh().catch(() => {});
+          }, 400);
+        });
+      } catch {
+        // Fall back to interval polling if fs.watch is unsupported
+      }
+    }
+    const docsDir = path.join(settings.workDirectory, 'docs');
+    if (fs.existsSync(docsDir) && docsDir.toLowerCase() !== tasksDir.toLowerCase()) {
+      try {
+        let debounceTimer = null;
+        this.docsWatcher = fs.watch(docsDir, { persistent: false }, () => {
+          if (debounceTimer) clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(() => {
+            if (!this.closed) this.refresh().catch(() => {});
+          }, 400);
+        });
+      } catch {}
+    }
+  }
+
+  async refresh() {
+    if (this.scanPromise) {
+      this.scanPending = true;
+      return this.scanPromise;
+    }
+    this.isScanning = true;
+    this.scanError = null;
+    this.scanPromise = this.performScan().then(snapshot => {
+      this.currentSnapshot = snapshot;
+      this.emit('snapshot', snapshot);
+      return snapshot;
+    }).catch(error => {
+      this.scanError = '任务运行记录或配置读取失败，调度已暂停';
+      this.currentSnapshot = this.buildSnapshot(new Date(), this.scanError, [this.scanError]);
+      this.emit('snapshot', this.currentSnapshot);
+      throw error;
+    }).finally(() => {
+      this.isScanning = false;
+      this.scanPromise = null;
+      if (this.scanPending && !this.closed) {
+        this.scanPending = false;
+        clearTimeout(this.pendingScanTimer);
+        this.pendingScanTimer = setTimeout(() => this.refresh().catch(() => {}), 100);
+        this.pendingScanTimer.unref?.();
+      }
+    });
+    return this.scanPromise;
+  }
+
+  async performScan() {
+    const settings = this.getSettings();
+    const chains = this.getChains() || [];
+    this.runs.load(settings.workDirectory);
+    const contracts = this.contractStore.load(settings.workDirectory);
+    const previousStatuses = new Map();
+    const now = new Date();
+    const errors = [];
+    const notifications = [];
+    const seenIds = new Set();
+    const tasksDir = path.join(settings.workDirectory, settings.taskSubdirectory || 'tasks');
+
+    if (!fs.existsSync(settings.workDirectory)) {
+      this.entries.clear();
+      errors.push(`工作目录在磁盘上不存在: ${settings.workDirectory}`);
+      return this.buildSnapshot(now, `工作目录不存在: ${settings.workDirectory}`, errors);
+    }
+
+    if (!fs.existsSync(tasksDir)) {
+      this.entries.clear();
+      return this.buildSnapshot(now, '工作目录下还没有任务卡片', errors);
+    }
+
+    let files = [];
+    try {
+      files = fs.readdirSync(tasksDir)
+        .filter(f => f.endsWith('.json')
+          && !f.toLowerCase().startsWith('.env.')
+          && !f.toLowerCase().endsWith('.output.json'))
+        .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+    } catch {
+      errors.push('任务目录无法读取');
+      return this.buildSnapshot(now, '扫描暂时失败', errors);
+    }
+
+    for (const fileName of files) {
+      const cardPath = path.join(tasksDir, fileName);
+      let json = '';
+      try {
+        json = fs.readFileSync(cardPath, 'utf8');
+      } catch {
+        const invalidId = 'invalid:' + cardPath;
+        seenIds.add(invalidId);
+        this.entries.set(invalidId, {
+          id: invalidId,
+          cardPath,
+          card: null,
+          fingerprint: '',
+          state: this.newState(now),
+          error: '卡片暂时无法读取，下次扫描重试',
+          warnings: []
+        });
+        continue;
+      }
+
+      const parsed = parseCard(json, cardPath, settings.workDirectory, {
+        staleAfterMinutes: settings.defaultStaleAfterMinutes,
+        maxWatchHours: settings.defaultMaxWatchHours,
+        blockedPrefix: settings.defaultBlockedPrefix,
+        progressPrefix: settings.defaultProgressPrefix
+      });
+
+      if (!parsed.card) {
+        const invalidId = 'invalid:' + cardPath;
+        seenIds.add(invalidId);
+        this.entries.set(invalidId, {
+          id: invalidId,
+          cardPath,
+          card: null,
+          fingerprint: '',
+          state: this.newState(now),
+          error: parsed.error,
+          warnings: parsed.warnings
+        });
+        continue;
+      }
+
+      const overrides = Object.hasOwn(contracts, parsed.card.id.toLowerCase()) ? normalizeContract(contracts[parsed.card.id.toLowerCase()]) : {};
+      const card = { ...parsed.card, ...overrides };
+      const idKey = card.id.toLowerCase();
+      if (seenIds.has(idKey)) {
+        const existing = this.entries.get(card.id);
+        if (existing) {
+          existing.warnings.push(`重复 id：已忽略卡片 ${path.basename(cardPath)}（id 不区分大小写）`);
+        }
+        continue;
+      }
+      seenIds.add(idKey);
+
+      const fingerprint = this.computeFingerprint(`${json}|${JSON.stringify(overrides)}`, settings);
+      const loaded = this.loadState(card.id, settings.workDirectory, now);
+      const previous = this.entries.get(card.id);
+      const oldStatus = previous?.card ? previous.state.lastStatus : loaded.state.lastStatus;
+
+      if (loaded.fingerprint && loaded.fingerprint !== fingerprint) {
+        this.resetTerminal(loaded.state);
+      }
+
+      previousStatuses.set(card.id, oldStatus);
+      const entry = {
+        id: card.id,
+        cardPath,
+        card,
+        fingerprint,
+        state: loaded.state,
+        warnings: parsed.warnings,
+        error: null,
+        message: null
+      };
+      this.entries.set(card.id, entry);
+
+
+    }
+
+    // Clean up missing tasks
+    for (const [id] of this.entries.entries()) {
+      if (!seenIds.has(id.toLowerCase()) && !seenIds.has(id)) {
+        this.entries.delete(id);
+      }
+    }
+
+    const layout = this.layoutStore?.load(settings.workDirectory) || {};
+    this.graph = buildTaskGraph([...this.entries.values()].filter(e => e.card).map(e => e.card), chains, layout);
+    for (const entry of this.entries.values()) if (entry.card) entry.outputResult = this.readParameterDocument(entry.card.outputDoc);
+    for (const id of this.graph.order) {
+      const entry = this.entries.get(id);
+      if (!entry?.card) continue;
+      this.evaluateEntry(entry, now);
+      if (entry.state.lastStatus !== previousStatuses.get(id) && ['Completed', 'Blocked', 'Stale'].includes(entry.state.lastStatus)) {
+        notifications.push({ id, title: entry.card.title, status: entry.state.lastStatus });
+      }
+      try { this.saveState(entry, settings.workDirectory); }
+      catch { entry.unsaved = true; errors.push('部分任务状态暂时无法保存'); }
+    }
+    await this.checkAndAutoTriggerTasks(null, settings);
+    this.runs.pump();
+    for (const entry of this.entries.values()) if (entry.run) this.evaluateEntry(entry, now);
+    const snapshot = this.buildSnapshot(now, this.entries.size === 0 ? '工作目录下还没有任务卡片' : null, errors);
+    for (const notification of notifications) this.notifier?.notify(notification).catch(() => {});
+
+    return snapshot;
+  }
+
+  readFeedbackDocument(filePath, cardPath = null) {
+    let resolvedPath = filePath;
+    if (!fs.existsSync(resolvedPath) && cardPath) {
+      const alt = path.resolve(path.dirname(cardPath), path.basename(filePath));
+      if (fs.existsSync(alt)) {
+        resolvedPath = alt;
+      }
+    }
+    if (!fs.existsSync(resolvedPath)) {
+      return { exists: false, readable: false, content: '' };
+    }
+
+    try {
+      const stat = fs.statSync(resolvedPath);
+      let content = '';
+      let truncated = false;
+
+      if (stat.size > MAX_FEEDBACK_BYTES) {
+        truncated = true;
+        const fd = fs.openSync(resolvedPath, 'r');
+        const buffer = Buffer.alloc(TAIL_BYTES);
+        const position = Math.max(0, stat.size - TAIL_BYTES);
+        fs.readSync(fd, buffer, 0, TAIL_BYTES, position);
+        fs.closeSync(fd);
+        content = buffer.toString('utf8');
+      } else {
+        content = fs.readFileSync(resolvedPath, 'utf8');
+      }
+
+      return {
+        exists: true,
+        readable: true,
+        content,
+        lastModifiedAt: stat.mtime.toISOString(),
+        truncated
+      };
+    } catch {
+      return {
+        exists: true,
+        readable: false,
+        content: '',
+        error: '反馈文档暂时无法读取，将在下次轮询重试'
+      };
+    }
+  }
+
+  readParameterDocument(filePath) {
+    if (!filePath || !fs.existsSync(filePath)) {
+      return { exists: false, readable: false, value: null, error: null };
+    }
+    try {
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile()) return { exists: true, readable: false, value: null, error: '参数文档不是文件' };
+      if (stat.size > MAX_PARAMETER_BYTES) {
+        return { exists: true, readable: false, value: null, error: '参数文档超过 1 MB' };
+      }
+      const content = fs.readFileSync(filePath, 'utf8');
+      const value = JSON.parse(content);
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        return { exists: true, readable: false, value: null, error: '参数文档必须是 JSON 对象' };
+      }
+      return { exists: true, readable: true, value, error: null, mtimeMs: stat.mtimeMs,
+        hash: crypto.createHash('sha256').update(content).digest('hex') };
+    } catch {
+      return { exists: true, readable: false, value: null, error: '参数文档不是有效 JSON' };
+    }
+  }
+
+  populateParameterInputs(entry) {
+    const input = Object.create(null), files = Object.create(null), missing = [], errors = [];
+    const links = this.graph.links.filter(link => link.to === entry.id && link.passParameters);
+    for (const link of links) {
+      const dependency = this.entries.get(link.from);
+      if (!dependency || dependency.state.lastStatus !== 'Completed') continue;
+      const output = dependency.outputResult;
+      const outputErrors = checkOutputDocument(output, dependency.card);
+      const producerRun = this.runs.latest(this.getSettings().workDirectory, dependency.id);
+      if (producerRun?.outputBaseline?.hash && producerRun.status === 'Completed'
+        && output?.hash === producerRun.outputBaseline.hash && output.mtimeMs <= producerRun.outputBaseline.mtimeMs) outputErrors.push('本次运行尚未更新输出参数文档');
+      if (output?.value?.runId && producerRun && output.value.runId !== producerRun.runId) outputErrors.push('输出参数不属于本次运行');
+      if (outputErrors.length) {
+        missing.push(dependency.id);
+        if (entry.card.requireInputParameters || entry.card.inputSchema) errors.push(...outputErrors.map(error => `${dependency.id}: ${error}`));
+        continue;
+      }
+      const expectedVersion = Object.entries(entry.card.inputVersions || {}).find(([id]) => id.toLowerCase() === dependency.id.toLowerCase())?.[1];
+      if (expectedVersion && output.value.version !== expectedVersion) errors.push(`${dependency.id}: 输入参数版本不符`);
+      input[dependency.id] = Object.hasOwn(output.value, 'parameters') ? output.value.parameters : output.value;
+      files[dependency.id] = dependency.card.outputDoc;
+    }
+    if (!entry.blockedBy.length && entry.card.inputSchema) errors.push(...validateParameters(input, entry.card.inputSchema));
+    entry.inputParameters = input; entry.inputParameterFiles = files;
+    entry.missingInputParameters = missing; entry.parameterErrors = errors.slice(0, 30);
+    entry.outputErrors = entry.outputResult?.exists ? checkOutputDocument(entry.outputResult, entry.card) : [];
+  }
+
+  evaluateEntry(entry, now) {
+    const { card, state } = entry;
+    const run = this.runs.latest(this.getSettings().workDirectory, entry.id);
+    if (run && state.executionRequested && run.requestId === state.executionRequestId) state.executionRequested = false;
+    entry.run = run;
+    entry.blockedBy = (this.graph.parentsMap[entry.id] || []).filter(id => this.entries.get(id)?.state.lastStatus !== 'Completed');
+    entry.startRequired = card.autoStart === false && card.autoStartConfigured !== false && !state.started;
+    this.populateParameterInputs(entry);
+    if (state.stopped) { state.lastStatus = 'Stopped'; return; }
+    if (this.graph.cycleTaskIds.includes(entry.id)) { state.lastStatus = 'Blocked'; entry.message = '任务依赖存在循环，已停止调度'; return; }
+    if (run && !state.executionRequested) {
+      if (['Failed', 'Interrupted', 'Cancelled'].includes(run.status)) {
+        state.lastStatus = run.status === 'Cancelled' ? 'Stopped' : run.attempts?.at(-1)?.errorType === 'TimedOut' ? 'TimedOut' : 'Blocked';
+        entry.message = run.error; return;
+      }
+      if (['Queued', 'RetryWaiting', 'Starting', 'Running'].includes(run.status)) {
+        state.lastStatus = ['Queued', 'RetryWaiting'].includes(run.status) ? 'Waiting' : 'Running';
+        entry.message = entry.parameterErrors.join('；') || run.waitingReason || RUN_LABELS[run.status]; return;
+      }
+      if (run.status === 'Completed') { state.lastStatus = 'Completed'; return; }
+    }
+    if (!entry.blockedBy.length && entry.parameterErrors.length && (!run || state.executionRequested)) {
+      state.lastStatus = 'Waiting'; entry.message = `等待有效输入参数：${entry.parameterErrors.join('；')}`; return;
+    }
+    const shouldRead = !entry.startRequired && !entry.blockedBy.length && !state.executionRequested && !['Completed', 'TimedOut'].includes(state.lastStatus);
+    let read = { exists: true, readable: false, content: '' };
+    if (shouldRead) read = (run?.status === 'AwaitingCompletion' && readRunFeedback(card.feedbackDoc, run.feedbackBaseline)) || this.readFeedbackDocument(card.feedbackDoc, entry.cardPath);
+    const evaluation = evaluateTask(card, read, state, now, { startRequired: entry.startRequired || state.executionRequested, blockedBy: entry.blockedBy });
+    entry.message = evaluation.message;
+    if (run?.status === 'AwaitingCompletion') {
+      // Preserve cumulative stage progress, while accepting terminal markers only
+      // from the document portion written during this attempt.
+      const whole = this.readFeedbackDocument(card.feedbackDoc, entry.cardPath);
+      if (whole.readable && state.snapshot) {
+        const progress = parseFeedback(whole.content, card);
+        state.snapshot.progressLines = progress.progressLines;
+        state.snapshot.completedStages = progress.completedStages;
+        state.snapshot.lastProgress = progress.lastProgress;
+      }
+      if (state.lastStatus === 'Completed') this.runs.finish(run, 'Completed');
+      else if (['Blocked', 'TimedOut'].includes(state.lastStatus)) this.runs.finish(run, 'Failed', state.lastStatus === 'TimedOut' ? '等待任务完成标记超时' : 'Agent 报告任务阻塞');
+      else entry.message = RUN_LABELS.AwaitingCompletion;
+    }
+  }
+
+  loadState(id, workDir, now) {
+    const cached = this.entries.get(id);
+    if (cached?.card && cached.unsaved) {
+      return { fingerprint: cached.fingerprint, state: cached.state };
+    }
+
+    const stateFile = path.join(workDir, '.state', `${id}.json`);
+    if (fs.existsSync(stateFile)) {
+      try {
+        const raw = fs.readFileSync(stateFile, 'utf8');
+        const parsed = JSON.parse(raw);
+        const fp = parsed.Fingerprint || parsed.fingerprint;
+        const s = parsed.State || parsed.state;
+
+        if (s && fp) {
+          const rawStatus = s.LastStatus ?? s.lastStatus;
+          const status = typeof rawStatus === 'number' ? STATUS_MAP[rawStatus] : rawStatus;
+
+          const snapshot = s.Snapshot || s.snapshot || {};
+          const progressLines = snapshot.ProgressLines || snapshot.progressLines || [];
+          const previewLines = snapshot.PreviewLines || snapshot.previewLines || [];
+          const term = snapshot.TerminalStatus ?? snapshot.terminalStatus;
+          const terminalStatus = typeof term === 'number' ? STATUS_MAP[term] : term;
+
+          return {
+            fingerprint: fp,
+            state: {
+              firstSeenAt: s.FirstSeenAt || s.firstSeenAt || now.toISOString(),
+              watchStartedAt: s.WatchStartedAt || s.watchStartedAt || now.toISOString(),
+              lastCheckedAt: s.LastCheckedAt || s.lastCheckedAt || null,
+              lastChangedAt: s.LastChangedAt || s.lastChangedAt || null,
+              lastReadTruncated: Boolean(s.LastReadTruncated ?? s.lastReadTruncated),
+              stopped: Boolean(s.Stopped ?? s.stopped),
+              started: Boolean(s.Started ?? s.started),
+              archived: Boolean(s.Archived ?? s.archived),
+              executionRequested: Boolean(s.ExecutionRequested ?? s.executionRequested),
+              executionRequestId: s.ExecutionRequestId || s.executionRequestId || null,
+              autoTriggeredAt: s.AutoTriggeredAt || s.autoTriggeredAt || null,
+              completedAt: s.CompletedAt || s.completedAt || null,
+              blockedAt: s.BlockedAt || s.blockedAt || null,
+              lastStatus: status || 'Waiting',
+              snapshot: {
+                progressLines,
+                previewLines,
+                terminalStatus: terminalStatus || null,
+                blockedReason: snapshot.BlockedReason || snapshot.blockedReason || null,
+                completedStages: progressLines.length,
+                lastProgress: progressLines.length > 0 ? progressLines[progressLines.length - 1] : null
+              }
+            }
+          };
+        }
+      } catch {
+        // Use default new state on read/parse error
+      }
+    }
+
+    return { fingerprint: null, state: this.newState(now) };
+  }
+
+  saveState(entry, workDir) {
+    const stateDir = path.join(workDir, '.state');
+    if (!fs.existsSync(stateDir)) {
+      fs.mkdirSync(stateDir, { recursive: true });
+    }
+
+    const stateFile = path.join(stateDir, `${entry.id}.json`);
+    const statusInt = STATUS_TO_INT[entry.state.lastStatus] ?? 0;
+    const termInt = entry.state.snapshot?.terminalStatus
+      ? STATUS_TO_INT[entry.state.snapshot.terminalStatus]
+      : null;
+
+    const data = {
+      Fingerprint: entry.fingerprint,
+      State: {
+        FirstSeenAt: entry.state.firstSeenAt,
+        WatchStartedAt: entry.state.watchStartedAt,
+        LastCheckedAt: entry.state.lastCheckedAt,
+        LastChangedAt: entry.state.lastChangedAt,
+        LastReadTruncated: entry.state.lastReadTruncated,
+        Stopped: entry.state.stopped,
+        Started: entry.state.started === true,
+        Archived: entry.state.archived,
+        ExecutionRequested: entry.state.executionRequested === true,
+        ExecutionRequestId: entry.state.executionRequestId || null,
+        AutoTriggeredAt: entry.state.autoTriggeredAt || null,
+        CompletedAt: entry.state.completedAt,
+        BlockedAt: entry.state.blockedAt,
+        LastStatus: statusInt,
+        Snapshot: {
+          ProgressLines: entry.state.snapshot?.progressLines || [],
+          PreviewLines: entry.state.snapshot?.previewLines || [],
+          TerminalStatus: termInt,
+          BlockedReason: entry.state.snapshot?.blockedReason || null,
+          CompletedStages: entry.state.snapshot?.completedStages || 0,
+          LastProgress: entry.state.snapshot?.lastProgress || null
+        }
+      }
+    };
+
+    writeJsonAtomic(stateFile, data);
+    entry.unsaved = false;
+  }
+
+  newState(now) {
+    const nowIso = now.toISOString();
+    return {
+      firstSeenAt: nowIso,
+      watchStartedAt: nowIso,
+      lastCheckedAt: null,
+      lastChangedAt: null,
+      lastReadTruncated: false,
+      stopped: false,
+      started: false,
+      executionRequested: false,
+      executionRequestId: null,
+      autoTriggeredAt: null,
+      archived: false,
+      completedAt: null,
+      blockedAt: null,
+      lastStatus: 'Waiting',
+      snapshot: {
+        progressLines: [],
+        previewLines: [],
+        terminalStatus: null,
+        blockedReason: null,
+        completedStages: 0,
+        lastProgress: null
+      }
+    };
+  }
+
+  resetTerminal(state) {
+    state.completedAt = null;
+    state.blockedAt = null;
+    if (state.snapshot) {
+      if (state.snapshot.terminalStatus) {
+        state.snapshot.terminalStatus = null;
+        state.snapshot.blockedReason = null;
+      }
+    }
+    if (['Completed', 'Blocked', 'TimedOut'].includes(state.lastStatus)) {
+      state.lastStatus = 'Waiting';
+    }
+  }
+
+  computeFingerprint(cardJson, settings) {
+    const content = `${cardJson}|${settings.defaultMaxWatchHours}|${settings.defaultStaleAfterMinutes}`;
+    return crypto.createHash('sha256').update(content, 'utf8').digest('hex').toUpperCase();
+  }
+
+  buildSnapshot(scannedAt, message, errors) {
+    const settings = this.getSettings();
+    const items = [];
+    for (const [, entry] of this.entries.entries()) {
+      if (!entry.card) {
+        items.push({
+          id: entry.id,
+          title: path.basename(entry.cardPath),
+          source: 'other',
+          sourceGroup: 'other',
+          createdAt: null,
+          startTimeSource: null,
+          status: 'Invalid',
+          stopped: false,
+          started: false,
+          startRequired: false,
+          blockedBy: [],
+          autoStart: true,
+          dependsOn: [],
+          parentIds: [],
+          tags: [],
+          archived: false,
+          progress: '卡片解析失败',
+          totalStages: null,
+          completedStages: 0,
+          lastChangedAt: null,
+          blockedReason: null,
+          previewLines: [],
+          message: entry.error,
+          warnings: entry.warnings,
+          cardPath: entry.cardPath,
+          commandPath: null,
+          hasCommand: false,
+          taskDoc: null,
+          feedbackDoc: null,
+          outputDoc: null,
+          outputReady: false,
+          outputParameters: null,
+          inputParameters: {},
+          inputParameterFiles: {},
+          missingInputParameters: [],
+          doneMarker: null,
+          model: null,
+          conversationId: null,
+          note: null
+        });
+        continue;
+      }
+
+      const card = entry.card;
+      const state = entry.state;
+      const snapshot = state.snapshot;
+
+      let progressText = '等待中';
+      if (state.stopped) {
+        progressText = '已手动停止';
+      } else if (entry.startRequired) {
+        progressText = '尚未启动';
+      } else if (entry.blockedBy?.length) {
+        progressText = '等待前置任务完成';
+      } else if (state.lastStatus === 'Completed') {
+        progressText = '已完成';
+      } else if (state.lastStatus === 'Blocked') {
+        progressText = snapshot?.blockedReason ? `阻塞: ${snapshot.blockedReason}` : '已阻塞';
+      } else if (state.lastStatus === 'TimedOut') {
+        progressText = '已超过最长监视时长';
+      } else if (snapshot?.lastProgress) {
+        progressText = snapshot.lastProgress;
+      } else if (state.lastStatus === 'Stale') {
+        progressText = '文档长期未更新（停滞）';
+      }
+
+      items.push({
+        id: card.id,
+        title: card.title,
+        source: card.source,
+        sourceGroup: card.sourceGroup,
+        createdAt: card.createdAt,
+        startTimeSource: card.startTimeSource,
+        status: state.lastStatus,
+        stopped: state.stopped,
+        started: state.started === true,
+        startRequired: entry.startRequired === true,
+        blockedBy: entry.blockedBy || [],
+        autoStart: card.autoStartConfigured === false ? true : card.autoStart === true,
+        dependsOn: this.graph.parentsMap[card.id] || [],
+        parentIds: this.graph.parentsMap[card.id] || [],
+        inputSchema: card.inputSchema,
+        outputSchema: card.outputSchema,
+        parameterVersion: card.parameterVersion,
+        inputVersions: card.inputVersions,
+        requireInputParameters: card.requireInputParameters,
+        maxRetries: card.maxRetries,
+        retryDelaySeconds: card.retryDelaySeconds,
+        execution: entry.run ? { ...entry.run, label: RUN_LABELS[entry.run.status] } : null,
+        parameterErrors: entry.parameterErrors || [],
+        outputErrors: entry.outputErrors || [],
+        tags: this.tagStore
+          ? this.tagStore.getTagsForTask(settings.workDirectory, card.id, card.tags)
+          : (card.tags || []),
+        archived: state.archived,
+        progress: entry.run && entry.run.status !== 'Completed' ? (entry.message || RUN_LABELS[entry.run.status]) : progressText,
+        totalStages: card.totalStages,
+        completedStages: snapshot?.completedStages || 0,
+        lastChangedAt: state.lastChangedAt,
+        blockedReason: entry.run?.error || snapshot?.blockedReason || null,
+        previewLines: snapshot?.previewLines || [],
+        message: entry.message,
+        warnings: entry.warnings,
+        cardPath: entry.cardPath,
+        commandPath: path.join(path.dirname(entry.cardPath), `${card.id}.command.txt`),
+        hasCommand: fs.existsSync(path.join(path.dirname(entry.cardPath), `${card.id}.command.txt`)),
+        taskDoc: card.taskDoc,
+        feedbackDoc: card.feedbackDoc,
+        outputDoc: card.outputDoc,
+        outputReady: entry.outputResult?.readable === true && !entry.outputErrors?.length,
+        outputParameters: entry.outputResult?.readable ? entry.outputResult.value : null,
+        inputParameters: entry.inputParameters || {},
+        inputParameterFiles: entry.inputParameterFiles || {},
+        missingInputParameters: entry.missingInputParameters || [],
+        doneMarker: card.doneMarker,
+        model: card.model,
+        conversationId: card.conversationId || null,
+        note: card.note
+      });
+    }
+
+    // Sort tasks descending by createdAt (newest first)
+    items.sort((a, b) => {
+      const timeA = new Date(a.createdAt || 0).getTime();
+      const timeB = new Date(b.createdAt || 0).getTime();
+      if (timeB !== timeA) return timeB - timeA;
+      return (b.id || '').localeCompare(a.id || '');
+    });
+
+    return {
+      workDirectory: this.getSettings().workDirectory,
+      scannedAt: scannedAt.toISOString(),
+      graph: this.graph,
+      tasks: items,
+      count: items.length,
+      message,
+      errors
+    };
+  }
+
+  async stopTask(id) {
+    const entry = this.findEntry(id);
+    if (!entry) return this.currentSnapshot;
+    entry.state.stopped = true; entry.state.executionRequested = false;
+    this.runs.cancel(this.getSettings().workDirectory, entry.id);
+    this.saveState(entry, this.getSettings().workDirectory);
+    return this.refresh();
+  }
+
+  findEntry(id) {
+    return [...this.entries.values()].find(e => e.card && e.id.toLowerCase() === String(id).toLowerCase());
+  }
+
+  async startTask(id) { return this.startTasks([id]); }
+
+  async startTasks(ids, { retry = false } = {}) {
+    await this.refresh();
+    const settings = this.getSettings();
+    for (const id of new Set(ids)) {
+      const entry = this.findEntry(id);
+      if (!entry) continue;
+      const latest = this.runs.latest(settings.workDirectory, entry.id);
+      if (latest && ACTIVE_RUN_STATUSES.has(latest.status)) continue;
+      if (!retry && entry.state.lastStatus === 'Completed') continue;
+      entry.state.started = true; entry.state.stopped = false;
+      entry.state.watchStartedAt = new Date().toISOString();
+      if (this.safeExecFn) entry.state.executionRequested = true;
+      entry.state.executionRequestId = crypto.randomUUID();
+      this.resetTerminal(entry.state);
+      this.saveState(entry, settings.workDirectory);
+    }
+    return this.refresh();
+  }
+
+  async resumeTask(id) { return this.startTasks([id], { retry: true }); }
+
+  async archiveTask(id, archived = true) {
+    const entry = this.entries.get(id);
+    if (!entry || !entry.card) return this.currentSnapshot;
+    entry.state.archived = Boolean(archived);
+    entry.message = null;
+    const settings = this.getSettings();
+    try {
+      this.saveState(entry, settings.workDirectory);
+    } catch {
+      entry.unsaved = true;
+    }
+    return this.refresh();
+  }
+
+  async switchWorkDirectory() {
+    this.entries.clear();
+    this.setupWatcher();
+    return this.refresh();
+  }
+
+  async checkAndAutoTriggerTasks(_snapshot, settings) {
+    if (!this.safeExecFn) return [];
+    const triggered = [];
+    for (const entry of this.entries.values()) {
+      if (!entry.card || entry.state.stopped || this.graph.cycleTaskIds.includes(entry.id)) continue;
+      const latest = this.runs.latest(settings.workDirectory, entry.id);
+      if (latest && ACTIVE_RUN_STATUSES.has(latest.status)) continue;
+      const requested = entry.state.executionRequested;
+      const auto = (entry.card.autoTrigger || settings.autoTriggerOnParentDone) && (this.graph.parentsMap[entry.id] || []).length;
+      if (!requested && (!auto || latest || entry.state.autoTriggeredAt || entry.state.lastStatus === 'Completed')) continue;
+      if (entry.blockedBy.length || entry.parameterErrors.length) continue;
+      const run = this.runs.enqueue(settings.workDirectory, entry.id, {
+        fingerprint: entry.fingerprint,
+        requestId: entry.state.executionRequestId,
+        maxRetries: entry.card.maxRetries ?? settings.taskMaxRetries ?? 0,
+        retryDelaySeconds: entry.card.retryDelaySeconds ?? settings.taskRetryDelaySeconds ?? 5
+      });
+      entry.state.started = true; entry.state.executionRequested = false;
+      if (!requested) entry.state.autoTriggeredAt = new Date().toISOString();
+      entry.state.lastStatus = 'Waiting'; entry.run = run; entry.message = RUN_LABELS[run.status];
+      this.saveState(entry, settings.workDirectory);
+      triggered.push(entry.id);
+      this.emit(requested ? 'task-started' : 'task-auto-triggered', { taskId: entry.id, title: entry.card.title, runId: run.runId });
+    }
+    return triggered;
+  }
+
+  executionReady(run) {
+    if (this.scanError) return this.scanError;
+    if (run.workDirectory !== this.getSettings().workDirectory) return '等待切回任务工作目录';
+    const entry = this.findEntry(run.taskId);
+    if (!entry || entry.state.stopped) return '任务不存在或已停止';
+    if (entry.fingerprint !== run.fingerprint) return '任务卡片已变化，请停止本次排队后重新启动';
+    if (this.graph.cycleTaskIds.includes(entry.id)) return '任务依赖存在循环';
+    entry.blockedBy = (this.graph.parentsMap[entry.id] || []).filter(id => this.findEntry(id)?.state.lastStatus !== 'Completed');
+    if (entry.blockedBy.length) return `等待前置任务：${entry.blockedBy.join('、')}`;
+    for (const dependency of this.entries.values()) if (dependency.card) dependency.outputResult = this.readParameterDocument(dependency.card.outputDoc);
+    this.populateParameterInputs(entry);
+    return entry.parameterErrors.join('；') || null;
+  }
+
+  async executeRun(run, hooks) {
+    const entry = this.findEntry(run.taskId);
+    if (!entry || run.workDirectory !== this.getSettings().workDirectory) throw new Error('任务工作目录已切换');
+    const card = entry.card, settings = this.getSettings();
+    run.inputFile = path.join(run.workDirectory, '.state', 'runs', `${run.runId}.attempt-${run.attempt}.input.json`);
+    if (run.attempts?.length) run.attempts.at(-1).inputFile = run.inputFile;
+    writeJsonAtomic(run.inputFile, { schema: 1, runId: run.runId, taskId: card.id,
+      inputParameters: entry.inputParameters || {}, inputParameterFiles: entry.inputParameterFiles || {} });
+    run.feedbackBaseline = feedbackBaseline(card.feedbackDoc, card);
+    const previousOutput = this.readParameterDocument(card.outputDoc);
+    run.outputBaseline = { hash: previousOutput.hash || null, mtimeMs: previousOutput.mtimeMs || 0 };
+    entry.state.watchStartedAt = new Date().toISOString();
+    this.runs.save(run); this.saveState(entry, run.workDirectory);
+    const stored = readTaskCommandFile(run.workDirectory, card.id, settings.taskSubdirectory || 'tasks');
+    let tokens = stored?.commandLineText ? tokenizeCommandLine(stored.commandLineText) : null;
+    const prompt = buildTaskPrompt({ taskId: card.id, taskDocRel: card.taskDoc, feedbackDocRel: card.feedbackDoc, doneMarker: card.doneMarker,
+      inputFile: run.inputFile, outputDoc: card.outputDoc, parameterVersion: card.parameterVersion, outputSchema: card.outputSchema, runId: run.runId });
+    if (tokens?.length) {
+      // Refresh only the application's generated prompt; custom command arguments
+      // and the original command document remain untouched.
+      const legacyPrompts = [
+        buildTaskPrompt({ taskId: card.id, doneMarker: card.doneMarker }),
+        buildTaskPrompt({ taskId: card.id, taskDocRel: card.taskDoc, feedbackDocRel: card.feedbackDoc, doneMarker: card.doneMarker }),
+        buildTaskPrompt({ taskId: card.id, taskDocRel: path.relative(run.workDirectory, card.taskDoc),
+          feedbackDocRel: path.relative(run.workDirectory, card.feedbackDoc), doneMarker: card.doneMarker })
+      ];
+      const generated = stored.managedPrompt || legacyPrompts.find(value => tokens.at(-1) === value);
+      if (generated && tokens.at(-1) === generated) tokens[tokens.length - 1] = prompt;
+
+      // 容错与配置补全：若任务未显式指定模型/强度，自动读取看板配置并注入
+      const rawExe = tokens[0] || '';
+      const exeLower = path.basename(rawExe).toLowerCase();
+      const agentKey = ['agy', 'agy.exe'].includes(exeLower) ? 'antigravity'
+        : ['codex', 'codex.cmd', 'codex.exe'].includes(exeLower) ? 'codex'
+        : ['gemini', 'gemini.cmd', 'gemini.exe'].includes(exeLower) ? 'gemini'
+        : ['claude', 'claude.cmd', 'claude.exe'].includes(exeLower) ? 'claude'
+        : (card.agent || card.source || settings.defaultAgent || 'antigravity');
+
+      const overrides = this.taskExecStore?.get(run.workDirectory, card.id) || {};
+      const effective = resolveEffectiveSettings({ agentId: agentKey, card, overrides, defaults: settings });
+      const effectiveModel = effective.effectiveValues.model;
+      const effectiveEffort = effective.effectiveValues.effort;
+
+      if (['agy', 'agy.exe'].includes(exeLower)) {
+        const modeIdx = tokens.indexOf('--mode');
+        if (modeIdx !== -1 && tokens[modeIdx + 1] === 'auto') {
+          tokens.splice(modeIdx, 2);
+        }
+        if (!tokens.includes('--dangerously-skip-permissions')) {
+          const printIdx = tokens.indexOf('--print');
+          if (printIdx !== -1) {
+            tokens.splice(printIdx, 0, '--dangerously-skip-permissions');
+          } else {
+            tokens.splice(1, 0, '--dangerously-skip-permissions');
+          }
+        }
+
+        // 如果没有指定模型，则自动读取配置加上模型；若有 overrides.model 则更新
+        if (overrides?.model) {
+          const mIdx = tokens.indexOf('--model');
+          if (mIdx !== -1 && mIdx + 1 < tokens.length) {
+            tokens[mIdx + 1] = overrides.model;
+          } else {
+            const printIdx = tokens.indexOf('--print');
+            const insertIdx = printIdx !== -1 ? printIdx : Math.max(1, tokens.length - 1);
+            tokens.splice(insertIdx, 0, '--model', overrides.model);
+          }
+        } else if (!tokens.includes('--model') && effectiveModel) {
+          const printIdx = tokens.indexOf('--print');
+          const insertIdx = printIdx !== -1 ? printIdx : Math.max(1, tokens.length - 1);
+          tokens.splice(insertIdx, 0, '--model', effectiveModel);
+        }
+
+        // 如果没有指定强度，则自动读取配置加上强度；若有 overrides.effort 则更新
+        if (overrides?.effort) {
+          const eIdx = tokens.indexOf('--effort');
+          if (eIdx !== -1 && eIdx + 1 < tokens.length) {
+            tokens[eIdx + 1] = overrides.effort;
+          } else {
+            const printIdx = tokens.indexOf('--print');
+            const insertIdx = printIdx !== -1 ? printIdx : Math.max(1, tokens.length - 1);
+            tokens.splice(insertIdx, 0, '--effort', overrides.effort);
+          }
+        } else if (!tokens.includes('--effort') && effectiveEffort) {
+          const printIdx = tokens.indexOf('--print');
+          const insertIdx = printIdx !== -1 ? printIdx : Math.max(1, tokens.length - 1);
+          tokens.splice(insertIdx, 0, '--effort', effectiveEffort);
+        }
+
+        const modelIdx = tokens.indexOf('--model');
+        const effortIdx = tokens.indexOf('--effort');
+        if (modelIdx !== -1 && effortIdx !== -1 && effortIdx + 1 < tokens.length) {
+          const mVal = (tokens[modelIdx + 1] || '').toLowerCase();
+          const eVal = (tokens[effortIdx + 1] || '').toLowerCase();
+          if (mVal.endsWith('-high') && (eVal === 'max' || eVal === 'xhigh')) {
+            tokens[effortIdx + 1] = 'high';
+          } else if (mVal.endsWith('-medium') && ['max', 'xhigh', 'high'].includes(eVal)) {
+            tokens[effortIdx + 1] = 'medium';
+          } else if (mVal.endsWith('-low') && ['max', 'xhigh', 'high', 'medium'].includes(eVal)) {
+            tokens[effortIdx + 1] = 'low';
+          }
+        }
+      } else if (['codex', 'codex.cmd', 'codex.exe'].includes(exeLower)) {
+        const bypassIdx = tokens.indexOf('--dangerously-bypass-approvals-and-sandbox');
+        if (bypassIdx !== -1) {
+          tokens.splice(bypassIdx, 1);
+          if (!tokens.includes('-s')) {
+            tokens.splice(bypassIdx, 0, '-s', 'workspace-write');
+          }
+        }
+        // codex exec 不支持 -a / --ask-for-approval（仅交互式 codex 根命令支持），若存在则剔除
+        let aIdx;
+        while ((aIdx = tokens.indexOf('-a')) !== -1) {
+          const count = (aIdx + 1 < tokens.length && !tokens[aIdx + 1].startsWith('-')) ? 2 : 1;
+          tokens.splice(aIdx, count);
+        }
+        let askIdx;
+        while ((askIdx = tokens.indexOf('--ask-for-approval')) !== -1) {
+          const count = (askIdx + 1 < tokens.length && !tokens[askIdx + 1].startsWith('-')) ? 2 : 1;
+          tokens.splice(askIdx, count);
+        }
+        // codex exec 不支持 --effort，若误传则剔除
+        let eIdx;
+        while ((eIdx = tokens.indexOf('--effort')) !== -1) {
+          const count = (eIdx + 1 < tokens.length && !tokens[eIdx + 1].startsWith('-')) ? 2 : 1;
+          tokens.splice(eIdx, count);
+        }
+        if (!tokens.includes('-s')) {
+          const execIdx = tokens.indexOf('exec');
+          const insertIdx = execIdx !== -1 ? execIdx + 1 : 1;
+          tokens.splice(insertIdx, 0, '-s', 'workspace-write');
+        }
+        if (!tokens.includes('--skip-git-repo-check')) {
+          const promptIdx = tokens.length - 1;
+          if (promptIdx >= 1) {
+            tokens.splice(promptIdx, 0, '--skip-git-repo-check');
+          } else {
+            tokens.push('--skip-git-repo-check');
+          }
+        }
+
+        // 如果没有指定模型，则自动读取配置加上模型；若有 overrides.model 则更新
+        if (overrides?.model) {
+          const mIdx = tokens.indexOf('-m');
+          if (mIdx !== -1 && mIdx + 1 < tokens.length) {
+            tokens[mIdx + 1] = overrides.model;
+          } else {
+            const modelIdx = tokens.indexOf('--model');
+            if (modelIdx !== -1 && modelIdx + 1 < tokens.length) {
+              tokens[modelIdx + 1] = overrides.model;
+            } else {
+              const execIdx = tokens.indexOf('exec');
+              const insertIdx = execIdx !== -1 ? execIdx + 1 : 1;
+              tokens.splice(insertIdx, 0, '-m', overrides.model);
+            }
+          }
+        } else if (!tokens.includes('-m') && !tokens.includes('--model') && effectiveModel) {
+          const execIdx = tokens.indexOf('exec');
+          const insertIdx = execIdx !== -1 ? execIdx + 1 : 1;
+          tokens.splice(insertIdx, 0, '-m', effectiveModel);
+        }
+      } else if (['gemini', 'gemini.cmd', 'gemini.exe'].includes(exeLower)) {
+        let eIdx;
+        while ((eIdx = tokens.indexOf('--effort')) !== -1) {
+          const count = (eIdx + 1 < tokens.length && !tokens[eIdx + 1].startsWith('-')) ? 2 : 1;
+          tokens.splice(eIdx, count);
+        }
+        if (!tokens.includes('--skip-trust')) {
+          const pIdx = tokens.indexOf('-p');
+          if (pIdx !== -1) {
+            tokens.splice(pIdx, 0, '--skip-trust');
+          } else {
+            tokens.splice(1, 0, '--skip-trust');
+          }
+        }
+        if (overrides?.model) {
+          const mIdx = tokens.indexOf('-m');
+          if (mIdx !== -1 && mIdx + 1 < tokens.length) {
+            tokens[mIdx + 1] = overrides.model;
+          } else {
+            const modelIdx = tokens.indexOf('--model');
+            if (modelIdx !== -1 && modelIdx + 1 < tokens.length) {
+              tokens[modelIdx + 1] = overrides.model;
+            } else {
+              const pIdx = tokens.indexOf('-p');
+              const insertIdx = pIdx !== -1 ? pIdx : 1;
+              tokens.splice(insertIdx, 0, '-m', overrides.model);
+            }
+          }
+        } else if (!tokens.includes('-m') && !tokens.includes('--model') && effectiveModel) {
+          const pIdx = tokens.indexOf('-p');
+          const insertIdx = pIdx !== -1 ? pIdx : 1;
+          tokens.splice(insertIdx, 0, '-m', effectiveModel);
+        }
+      } else if (['claude', 'claude.cmd', 'claude.exe'].includes(exeLower)) {
+        if (overrides?.model) {
+          const mIdx = tokens.indexOf('--model');
+          if (mIdx !== -1 && mIdx + 1 < tokens.length) {
+            tokens[mIdx + 1] = overrides.model;
+          } else {
+            tokens.splice(1, 0, '--model', overrides.model);
+          }
+        } else if (!tokens.includes('--model') && effectiveModel) {
+          tokens.splice(1, 0, '--model', effectiveModel);
+        }
+      }
+    }
+    if (!tokens?.length) {
+      const overrides = this.taskExecStore?.get(run.workDirectory, card.id) || {};
+      const effective = resolveEffectiveSettings({ card, overrides, defaults: settings });
+      const agent = effective.agent.value;
+      const mapping = getAgentParamMapping(agent);
+      const effectiveVals = { ...effective.effectiveValues };
+      if (mapping && effectiveVals.effort && mapping.effort?.[effectiveVals.effort]?.mapped === false) {
+        effectiveVals.effort = undefined;
+      }
+      const command = buildCommand({ id: agent, customPath: settings.agentCustomPaths?.[agent] }, effectiveVals, prompt);
+      tokens = [command.command, ...command.args];
+    }
+    // Custom commands receive the same immutable input snapshot through the environment.
+    return this.safeExecFn(tokens[0], tokens.slice(1), {
+      ...hooks, queue: this.processQueue, cwd: run.workDirectory,
+      env: {
+        ...buildProxyEnv(settings),
+        AGENT_TASK_INPUT: run.inputFile,
+        AGENT_TASK_RUN_ID: run.runId,
+        GEMINI_CLI_TRUST_WORKSPACE: 'true'
+      },
+      whitelist: [tokens[0]], allowMultiline: true, maxArgLength: 131072,
+      timeout: Math.min((card.maxWatchHours || 30) * 3600000, 86400000)
+    });
+  }
+
+  // Kept for callers that dispatch an already constructed command.
+  runTaskProcess(entry, commandLine, workDir) {
+    const tokens = tokenizeCommandLine(commandLine);
+    if (!this.safeExecFn || !tokens.length) return;
+    return this.safeExecFn(tokens[0], tokens.slice(1), { cwd: workDir,
+      env: {
+        ...buildProxyEnv(this.getSettings()),
+        GEMINI_CLI_TRUST_WORKSPACE: 'true'
+      },
+      whitelist: [tokens[0]], allowMultiline: true,
+      maxArgLength: 131072, timeout: Math.min((entry.card?.maxWatchHours || 30) * 3600000, 86400000) });
+  }
+}

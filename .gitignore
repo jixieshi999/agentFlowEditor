@@ -1,0 +1,23 @@
+node_modules/
+npm-debug.log*
+*.log
+dist/
+coverage/
+
+# Local runtime state and private instructions
+.state/
+.verification/
+tasks/
+AGENTS.md
+imgs/
+docs/*.md
+
+# Environment and secrets
+.env
+.env.*
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

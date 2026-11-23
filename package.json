@@ -1,0 +1,22 @@
+{
+  "name": "agent-flow-editor",
+  "version": "1.0.0",
+  "description": "Agent Flow Editor (AFE) - Visual workflow orchestrator, DAG editor and monitoring dashboard for AI agents",
+  "private": true,
+  "scripts": {
+    "start": "npm start --prefix web",
+    "dev": "npm run dev --prefix web",
+    "test": "npm test --prefix web"
+  },
+  "keywords": [
+    "agent",
+    "workflow",
+    "flow-editor",
+    "dag",
+    "task-board",
+    "dashboard",
+    "sse",
+    "afe"
+  ],
+  "license": "MIT"
+}
