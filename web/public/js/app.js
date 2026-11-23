@@ -34,6 +34,9 @@ class AgentTaskBoardApp {
     this.allTags = [];
     this.historyTasks = [];
     this.selectedHistoryTask = null;
+    this.scheduleModalTaskIds = [];
+    this.scheduleActiveTab = 'delay';
+    this.scheduleSelectedDelay = 15;
 
     this.sseClient = new SSEClient();
     this.init();
@@ -48,6 +51,7 @@ class AgentTaskBoardApp {
     });
     this.initCanvas();
     this.setupChatDrawer();
+    this.initScheduleModal();
     this.bindEvents();
     this.setupPullToRefresh();
 
@@ -547,6 +551,7 @@ class AgentTaskBoardApp {
     const countEl = document.getElementById('selected-count');
     if (countEl) countEl.textContent = String(count);
     document.getElementById('btn-start-selected')?.toggleAttribute('disabled', count === 0);
+    document.getElementById('btn-schedule-selected')?.toggleAttribute('disabled', count === 0);
     document.querySelectorAll('.task-select').forEach(input => {
       input.checked = this.selectedTaskIds.has(input.dataset.id);
     });
@@ -1123,7 +1128,8 @@ class AgentTaskBoardApp {
 
   renderTaskCardHtml(t) {
     const isInvalid = t.status === 'Invalid';
-    const statusClass = `status-${t.status.toLowerCase()}`;
+    const isScheduled = Boolean(t.scheduledAt && Date.parse(t.scheduledAt) > Date.now());
+    const statusClass = isScheduled ? 'status-scheduled' : `status-${t.status.toLowerCase()}`;
     const statusText = this.getTaskStatusLabel(t);
     const createdFormatted = formatDateTime(t.createdAt);
     const updatedFormatted = formatDateTime(t.lastChangedAt || t.createdAt);
@@ -1139,6 +1145,13 @@ class AgentTaskBoardApp {
     if (t.status === 'Completed') progressFillClass = 'completed';
     else if (t.status === 'Blocked') progressFillClass = 'blocked';
     else if (t.status === 'Stale') progressFillClass = 'stale';
+
+    const scheduledHtml = isScheduled
+      ? `<div class="task-scheduled-box">
+          <span>⏰ ${escapeHtml(t.progress || '计划启动中')}</span>
+          <button type="button" class="btn btn-sm btn-cancel-schedule" data-id="${escapeHtml(t.id)}" title="取消定时启动">取消定时</button>
+        </div>`
+      : '';
 
     const blockedHtml = (t.status === 'Blocked' && t.blockedReason)
       ? `<div class="task-blocked-box"><strong>阻塞原因：</strong>${escapeHtml(t.blockedReason)}</div>`
@@ -1190,6 +1203,7 @@ class AgentTaskBoardApp {
           </div>
         `}
 
+        ${scheduledHtml}
         ${blockedHtml}
         ${chainHtml}
         ${connectionHtml}
@@ -1203,7 +1217,10 @@ class AgentTaskBoardApp {
           <div class="card-actions">
             <button class="btn btn-sm btn-detail" data-id="${escapeHtml(t.id)}">详情</button>
             ${!isInvalid ? `
-              ${t.startRequired ? `
+              ${isScheduled ? `
+                <button class="btn btn-sm btn-cancel-schedule" data-id="${escapeHtml(t.id)}" title="取消定时启动">取消定时</button>
+                <button class="btn btn-sm btn-start" data-id="${escapeHtml(t.id)}" title="立即启动">立即启动</button>
+              ` : t.startRequired ? `
                 <button class="btn btn-sm btn-start" data-id="${escapeHtml(t.id)}">启动</button>
               ` : t.stopped ? `
                 <button class="btn btn-sm btn-resume" data-id="${escapeHtml(t.id)}">恢复</button>
@@ -1225,14 +1242,17 @@ class AgentTaskBoardApp {
   }
 
   renderTaskTableRowHtml(t) {
-    const statusClass = `status-${t.status.toLowerCase()}`;
+    const isScheduled = Boolean(t.scheduledAt && Date.parse(t.scheduledAt) > Date.now());
+    const statusClass = isScheduled ? 'status-scheduled' : `status-${t.status.toLowerCase()}`;
     const statusText = this.getTaskStatusLabel(t);
     const createdFormatted = formatDateTime(t.createdAt);
     const updatedFormatted = formatDateTime(t.lastChangedAt || t.createdAt);
     const isInvalid = t.status === 'Invalid';
-    const executionHint = t.blockedBy?.length
-      ? `<div class="form-hint">🔗 等待：${escapeHtml(t.blockedBy.join('、'))}</div>`
-      : (t.startRequired ? '<div class="form-hint">⏸️ 未启动</div>' : '');
+    const executionHint = isScheduled
+      ? `<div class="form-hint" style="color: var(--status-scheduled-fg);">⏰ 预计启动: ${formatDateTime(t.scheduledAt)}</div>`
+      : (t.blockedBy?.length
+        ? `<div class="form-hint">🔗 等待：${escapeHtml(t.blockedBy.join('、'))}</div>`
+        : (t.startRequired ? '<div class="form-hint">⏸️ 未启动</div>' : ''));
 
     return `
       <tr data-id="${escapeHtml(t.id)}">
@@ -1247,7 +1267,10 @@ class AgentTaskBoardApp {
           <div class="card-actions">
             <button class="btn btn-sm btn-detail" data-id="${escapeHtml(t.id)}">详情</button>
             ${!isInvalid ? `
-              ${t.startRequired ? `
+              ${isScheduled ? `
+                <button class="btn btn-sm btn-cancel-schedule" data-id="${escapeHtml(t.id)}" title="取消定时启动">取消定时</button>
+                <button class="btn btn-sm btn-start" data-id="${escapeHtml(t.id)}" title="立即启动">立即启动</button>
+              ` : t.startRequired ? `
                 <button class="btn btn-sm btn-start" data-id="${escapeHtml(t.id)}">启动</button>
               ` : t.stopped ? `
                 <button class="btn btn-sm btn-resume" data-id="${escapeHtml(t.id)}">恢复</button>
@@ -1457,6 +1480,10 @@ class AgentTaskBoardApp {
     if (saveBtn) {
       saveBtn.style.display = count > 0 ? 'inline-block' : 'none';
     }
+    const scheduleBtn = document.getElementById('btn-canvas-schedule');
+    if (scheduleBtn) {
+      scheduleBtn.style.display = count > 0 ? 'inline-block' : 'none';
+    }
 
     document.querySelectorAll('.canvas-node-card').forEach(node => {
       const id = node.dataset.id;
@@ -1576,7 +1603,8 @@ class AgentTaskBoardApp {
           </div>
           <div class="canvas-layer-tasks">
           ${layerTasks.map(t => {
-            const statusClass = `status-${t.status.toLowerCase()}`;
+            const isScheduled = Boolean(t.scheduledAt && Date.parse(t.scheduledAt) > Date.now());
+            const statusClass = isScheduled ? 'status-scheduled' : `status-${t.status.toLowerCase()}`;
             const statusText = this.getTaskStatusLabel(t);
             const myParents = parentsMap[t.id] || [];
 
@@ -2885,6 +2913,9 @@ class AgentTaskBoardApp {
 
   getTaskStatusLabel(task) {
     if (task.stopped) return '已停止';
+    if (task.scheduledAt && Date.parse(task.scheduledAt) > Date.now()) {
+      return '计划启动中';
+    }
     return task.execution?.label || this.getStatusLabel(task.status, task.stopped);
   }
 
@@ -2955,8 +2986,9 @@ class AgentTaskBoardApp {
     const t = this.activeTask.task;
 
     if (tabName === 'overview') {
+      const isScheduled = Boolean(t.scheduledAt && Date.parse(t.scheduledAt) > Date.now());
       const statusText = this.getTaskStatusLabel(t);
-      const statusClass = `status-${t.status.toLowerCase()}`;
+      const statusClass = isScheduled ? 'status-scheduled' : `status-${t.status.toLowerCase()}`;
       container.innerHTML = `
         <div class="form-group">
           <div style="display: flex; gap: 8px; align-items: center; margin-bottom: 12px;">
@@ -2964,6 +2996,23 @@ class AgentTaskBoardApp {
             <span class="source-badge">来源: ${escapeHtml(t.source)}</span>
           </div>
         </div>
+
+        ${isScheduled ? `
+          <div class="task-scheduled-box" style="margin-bottom: 12px;">
+            <div>
+              <strong>⏰ 已设置计划启动</strong><br>
+              <span>预计时间：${escapeHtml(formatDateTime(t.scheduledAt))} (${escapeHtml(t.progress || '计划启动中')})</span>
+            </div>
+            <div style="display: flex; gap: 6px;">
+              <button type="button" class="btn btn-sm btn-drawer-cancel-schedule" data-id="${escapeHtml(t.id)}">取消计划</button>
+              <button type="button" class="btn btn-sm btn-drawer-edit-schedule" data-id="${escapeHtml(t.id)}">修改时间</button>
+            </div>
+          </div>
+        ` : `
+          <div style="margin-bottom: 12px;">
+            <button type="button" class="btn btn-sm btn-drawer-edit-schedule" data-id="${escapeHtml(t.id)}">⏰ 设置定时/延时启动</button>
+          </div>
+        `}
 
         ${t.execution ? `<div class="task-chain-box">
           <strong>${escapeHtml(t.execution.label)}</strong> · 第 ${t.execution.attempt || 0} 次尝试<br>
@@ -5873,6 +5922,9 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
 
       if (btn.classList.contains('btn-detail')) {
         this.openTaskDetail(id);
+      } else if (btn.classList.contains('btn-cancel-schedule')) {
+        e.stopPropagation();
+        this.cancelScheduleTasks([id]);
       } else if (btn.classList.contains('btn-start')) {
         this.startTask(id);
       } else if (btn.classList.contains('btn-stop')) {
@@ -5945,6 +5997,20 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
 
     // Drawer Body Tag events
     document.getElementById('drawer-body')?.addEventListener('click', (e) => {
+      const cancelSchedBtn = e.target.closest('.btn-drawer-cancel-schedule');
+      if (cancelSchedBtn && this.activeTask?.task?.id) {
+        e.stopPropagation();
+        this.cancelScheduleTasks([this.activeTask.task.id]).then(() => {
+          if (this.activeTask?.task?.id) this.openTaskDetail(this.activeTask.task.id);
+        });
+        return;
+      }
+      const editSchedBtn = e.target.closest('.btn-drawer-edit-schedule');
+      if (editSchedBtn && this.activeTask?.task?.id) {
+        e.stopPropagation();
+        this.openScheduleModal([this.activeTask.task.id]);
+        return;
+      }
       const addBtn = e.target.closest('.btn-add-tag-inline');
       if (addBtn && this.activeTask?.task?.id) {
         e.stopPropagation();
@@ -6045,6 +6111,324 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
     // Mobile Sidebar Drawer Toggle & Backdrop
     document.getElementById('btn-toggle-sidebar')?.addEventListener('click', () => this.toggleMobileSidebar());
     document.getElementById('sidebar-backdrop')?.addEventListener('click', () => this.closeMobileSidebar());
+  }
+
+  initScheduleModal() {
+    this.scheduleModalTaskIds = [];
+    this.scheduleActiveTab = 'delay';
+    this.scheduleSelectedDelay = 15;
+
+    const modal = document.getElementById('modal-schedule-tasks');
+    if (!modal) return;
+
+    // Close & Cancel buttons
+    document.getElementById('modal-schedule-close-btn')?.addEventListener('click', () => this.closeScheduleModal());
+    document.getElementById('btn-schedule-modal-cancel')?.addEventListener('click', () => this.closeScheduleModal());
+
+    // Tabs
+    modal.querySelectorAll('.schedule-tab-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.scheduleTab;
+        this.scheduleActiveTab = tab;
+        modal.querySelectorAll('.schedule-tab-btn').forEach(b => b.classList.toggle('active', b === btn));
+        const delayPanel = document.getElementById('schedule-panel-delay');
+        const clockPanel = document.getElementById('schedule-panel-clock');
+        if (delayPanel) delayPanel.style.display = tab === 'delay' ? 'block' : 'none';
+        if (clockPanel) clockPanel.style.display = tab === 'clock' ? 'block' : 'none';
+        this.updateSchedulePreview();
+      });
+    });
+
+    // Delay presets
+    modal.querySelectorAll('#schedule-panel-delay .schedule-preset-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        modal.querySelectorAll('#schedule-panel-delay .schedule-preset-btn').forEach(b => b.classList.toggle('active', b === btn));
+        this.scheduleSelectedDelay = Number(btn.dataset.delay);
+        const customInput = document.getElementById('schedule-custom-delay');
+        if (customInput) customInput.value = '';
+        this.updateSchedulePreview();
+      });
+    });
+
+    // Custom delay input
+    const customDelayInput = document.getElementById('schedule-custom-delay');
+    customDelayInput?.addEventListener('input', () => {
+      const val = parseFloat(customDelayInput.value);
+      if (!Number.isNaN(val) && val > 0) {
+        this.scheduleSelectedDelay = val;
+        modal.querySelectorAll('#schedule-panel-delay .schedule-preset-btn').forEach(b => b.classList.remove('active'));
+      } else {
+        this.scheduleSelectedDelay = null;
+      }
+      this.updateSchedulePreview();
+    });
+
+    // Datetime input
+    const dtInput = document.getElementById('schedule-datetime-input');
+    dtInput?.addEventListener('input', () => {
+      modal.querySelectorAll('#schedule-clock-presets .schedule-preset-btn').forEach(b => b.classList.remove('active'));
+      this.updateSchedulePreview();
+    });
+
+    // Clock presets
+    modal.querySelectorAll('#schedule-clock-presets .schedule-preset-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        modal.querySelectorAll('#schedule-clock-presets .schedule-preset-btn').forEach(b => b.classList.toggle('active', b === btn));
+        const preset = btn.dataset.presetTime;
+        const now = new Date();
+        const target = new Date();
+        if (preset === 'tonight-23') {
+          target.setHours(23, 0, 0, 0);
+          if (target.getTime() <= now.getTime()) {
+            target.setDate(target.getDate() + 1);
+          }
+        } else if (preset === 'tomorrow-09') {
+          target.setDate(target.getDate() + 1);
+          target.setHours(9, 0, 0, 0);
+        } else if (preset === 'tomorrow-14') {
+          target.setDate(target.getDate() + 1);
+          target.setHours(14, 0, 0, 0);
+        } else if (preset === 'tomorrow-20') {
+          target.setDate(target.getDate() + 1);
+          target.setHours(20, 0, 0, 0);
+        }
+        const pad = n => String(n).padStart(2, '0');
+        const dtStr = `${target.getFullYear()}-${pad(target.getMonth() + 1)}-${pad(target.getDate())}T${pad(target.getHours())}:${pad(target.getMinutes())}`;
+        if (dtInput) dtInput.value = dtStr;
+        this.updateSchedulePreview();
+      });
+    });
+
+    // Submit button
+    document.getElementById('btn-schedule-modal-submit')?.addEventListener('click', () => this.submitSchedule());
+
+    // Clear existing schedule button
+    document.getElementById('btn-schedule-modal-clear')?.addEventListener('click', () => {
+      if (this.scheduleModalTaskIds.length) {
+        this.cancelScheduleTasks(this.scheduleModalTaskIds);
+      }
+    });
+
+    // Toolbar buttons
+    document.getElementById('btn-schedule-selected')?.addEventListener('click', () => {
+      this.openScheduleModal([...this.selectedTaskIds]);
+    });
+    document.getElementById('btn-canvas-schedule')?.addEventListener('click', () => {
+      const ids = this.selectedCanvasTaskIds?.size ? [...this.selectedCanvasTaskIds] : [...this.selectedTaskIds];
+      this.openScheduleModal(ids);
+    });
+  }
+
+  openScheduleModal(taskIds = null) {
+    const ids = taskIds && taskIds.length ? taskIds : [...this.selectedTaskIds];
+    if (!ids || ids.length === 0) {
+      showToast('请先选择至少一个任务卡片');
+      return;
+    }
+    this.scheduleModalTaskIds = ids;
+    const modal = document.getElementById('modal-schedule-tasks');
+    if (!modal) return;
+
+    const countEl = document.getElementById('schedule-selected-count');
+    if (countEl) countEl.textContent = String(ids.length);
+
+    const tasksEl = document.getElementById('schedule-selected-tasks');
+    if (tasksEl) tasksEl.textContent = ids.join(', ');
+
+    // Check if any tasks already scheduled
+    const allTasks = this.snapshot?.tasks || [];
+    const scheduledCount = ids.filter(id => {
+      const t = allTasks.find(x => x.id === id);
+      return t?.scheduledAt && Date.parse(t.scheduledAt) > Date.now();
+    }).length;
+
+    const clearBtn = document.getElementById('btn-schedule-modal-clear');
+    if (clearBtn) {
+      if (scheduledCount > 0) {
+        clearBtn.style.display = 'inline-block';
+        clearBtn.textContent = `✕ 取消已设定时 (${scheduledCount})`;
+      } else {
+        clearBtn.style.display = 'none';
+      }
+    }
+
+    const errEl = document.getElementById('schedule-error-msg');
+    if (errEl) errEl.style.display = 'none';
+
+    // Reset to delay 15min by default
+    this.scheduleActiveTab = 'delay';
+    modal.querySelectorAll('.schedule-tab-btn').forEach(b => b.classList.toggle('active', b.dataset.scheduleTab === 'delay'));
+    const delayPanel = document.getElementById('schedule-panel-delay');
+    const clockPanel = document.getElementById('schedule-panel-clock');
+    if (delayPanel) delayPanel.style.display = 'block';
+    if (clockPanel) clockPanel.style.display = 'none';
+
+    modal.querySelectorAll('#schedule-panel-delay .schedule-preset-btn').forEach(b => {
+      b.classList.toggle('active', b.dataset.delay === '15');
+    });
+    this.scheduleSelectedDelay = 15;
+    const customInput = document.getElementById('schedule-custom-delay');
+    if (customInput) customInput.value = '';
+
+    // Initialize datetime picker with default +15m
+    const defaultDate = new Date(Date.now() + 15 * 60 * 1000);
+    const pad = n => String(n).padStart(2, '0');
+    const dtStr = `${defaultDate.getFullYear()}-${pad(defaultDate.getMonth() + 1)}-${pad(defaultDate.getDate())}T${pad(defaultDate.getHours())}:${pad(defaultDate.getMinutes())}`;
+    const dtInput = document.getElementById('schedule-datetime-input');
+    if (dtInput) dtInput.value = dtStr;
+
+    modal.style.display = 'flex';
+    this.updateSchedulePreview();
+  }
+
+  closeScheduleModal() {
+    const modal = document.getElementById('modal-schedule-tasks');
+    if (modal) modal.style.display = 'none';
+    this.scheduleModalTaskIds = [];
+  }
+
+  updateSchedulePreview() {
+    const previewText = document.getElementById('schedule-preview-text');
+    const previewHint = document.getElementById('schedule-preview-hint');
+    const submitBtn = document.getElementById('btn-schedule-modal-submit');
+    const errEl = document.getElementById('schedule-error-msg');
+    if (errEl) errEl.style.display = 'none';
+
+    const now = Date.now();
+
+    if (this.scheduleActiveTab === 'delay') {
+      if (this.scheduleSelectedDelay && this.scheduleSelectedDelay > 0) {
+        const targetTime = now + this.scheduleSelectedDelay * 60 * 1000;
+        const d = new Date(targetTime);
+        const diffMin = Math.round(this.scheduleSelectedDelay);
+        if (previewText) {
+          previewText.textContent = `${formatDateTime(d.toISOString())} (${diffMin} 分钟后)`;
+        }
+        if (previewHint) {
+          previewHint.textContent = `到达预定时间后，系统将自动唤醒并调度执行这 ${this.scheduleModalTaskIds.length} 个任务。`;
+        }
+        submitBtn?.removeAttribute('disabled');
+      } else {
+        if (previewText) previewText.textContent = '请选择或输入延时时长';
+        submitBtn?.setAttribute('disabled', 'true');
+      }
+    } else {
+      const dtInput = document.getElementById('schedule-datetime-input');
+      const val = dtInput?.value;
+      if (val) {
+        const parsed = new Date(val).getTime();
+        if (Number.isNaN(parsed)) {
+          if (previewText) previewText.textContent = '无效的时间格式';
+          submitBtn?.setAttribute('disabled', 'true');
+        } else if (parsed <= now) {
+          if (previewText) previewText.textContent = '⚠️ 启动时间必须晚于当前时间';
+          submitBtn?.setAttribute('disabled', 'true');
+        } else {
+          const diffSec = Math.round((parsed - now) / 1000);
+          let diffStr = '';
+          if (diffSec < 60) diffStr = `${diffSec} 秒`;
+          else if (diffSec < 3600) diffStr = `${Math.ceil(diffSec / 60)} 分钟`;
+          else {
+            const h = Math.floor(diffSec / 3600);
+            const m = Math.ceil((diffSec % 3600) / 60);
+            diffStr = `${h} 小时${m > 0 ? m + '分' : ''}`;
+          }
+          if (previewText) {
+            previewText.textContent = `${formatDateTime(new Date(parsed).toISOString())} (约 ${diffStr}后)`;
+          }
+          if (previewHint) {
+            previewHint.textContent = `到达预定时间后，系统将自动唤醒并调度执行这 ${this.scheduleModalTaskIds.length} 个任务。`;
+          }
+          submitBtn?.removeAttribute('disabled');
+        }
+      } else {
+        if (previewText) previewText.textContent = '请选择指定时间点';
+        submitBtn?.setAttribute('disabled', 'true');
+      }
+    }
+  }
+
+  async submitSchedule() {
+    const ids = this.scheduleModalTaskIds;
+    if (!ids || ids.length === 0) return;
+
+    let payload = { ids };
+    if (this.scheduleActiveTab === 'delay') {
+      if (!this.scheduleSelectedDelay || this.scheduleSelectedDelay <= 0) {
+        showToast('请选择或输入有效的延时时长');
+        return;
+      }
+      payload.delayMinutes = this.scheduleSelectedDelay;
+    } else {
+      const dtInput = document.getElementById('schedule-datetime-input');
+      const val = dtInput?.value;
+      if (!val) {
+        showToast('请选择指定启动时间');
+        return;
+      }
+      const parsed = new Date(val);
+      if (Number.isNaN(parsed.getTime()) || parsed.getTime() <= Date.now()) {
+        showToast('启动时间必须晚于当前时间');
+        return;
+      }
+      payload.scheduledAt = parsed.toISOString();
+    }
+
+    const submitBtn = document.getElementById('btn-schedule-modal-submit');
+    if (submitBtn) submitBtn.disabled = true;
+
+    try {
+      const res = await fetch('/api/tasks/schedule', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        const errEl = document.getElementById('schedule-error-msg');
+        if (errEl) {
+          errEl.textContent = data.error || '设置定时失败';
+          errEl.style.display = 'block';
+        } else {
+          showToast(data.error || '设置定时失败');
+        }
+        return;
+      }
+
+      this.closeScheduleModal();
+      this.selectedTaskIds.clear();
+      this.selectedCanvasTaskIds.clear();
+      this.renderSelectionControls();
+      this.updateCanvasSelectionUI();
+      if (data.snapshot) this.handleSnapshot(data.snapshot);
+      showToast(`已成功定时 ${ids.length} 个任务`);
+    } catch {
+      showToast('设置定时启动请求失败');
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  }
+
+  async cancelScheduleTasks(ids) {
+    const targetIds = Array.isArray(ids) ? ids : [ids];
+    if (!targetIds.length) return;
+    try {
+      const res = await fetch('/api/tasks/cancel-schedule', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: targetIds })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || '取消定时启动失败');
+        return;
+      }
+      this.closeScheduleModal();
+      if (data.snapshot) this.handleSnapshot(data.snapshot);
+      showToast(`已取消 ${targetIds.length} 个任务的定时计划`);
+    } catch {
+      showToast('取消定时启动请求失败');
+    }
   }
 }
 

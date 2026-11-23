@@ -1180,6 +1180,31 @@ export function createServer(options = {}) {
     }
   });
 
+  // POST /api/tasks/schedule — 对选中的任务设置定时或延时启动
+  app.post('/api/tasks/schedule', async (req, res) => {
+    try {
+      const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+      if (ids.length === 0) return res.status(400).json({ error: '请选择至少一个任务' });
+      const { scheduledAt, delayMinutes, delaySeconds } = req.body || {};
+      const snapshot = await monitor.scheduleTasks(ids, { scheduledAt, delayMinutes, delaySeconds });
+      res.json({ success: true, count: ids.length, snapshot });
+    } catch (err) {
+      res.status(400).json({ error: err.message || '设置定时/延时启动失败' });
+    }
+  });
+
+  // POST /api/tasks/cancel-schedule — 取消选中任务的定时计划
+  app.post('/api/tasks/cancel-schedule', async (req, res) => {
+    try {
+      const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+      if (ids.length === 0) return res.status(400).json({ error: '请选择至少一个任务' });
+      const snapshot = await monitor.cancelScheduleTasks(ids);
+      res.json({ success: true, count: ids.length, snapshot });
+    } catch (err) {
+      res.status(500).json({ error: err.message || '取消定时启动失败' });
+    }
+  });
+
   // POST /api/tasks/:id/stop
   app.post('/api/tasks/:id/stop', async (req, res) => {
     try {

@@ -49,6 +49,10 @@
   --status-stopped-bg: #E5E7EB;
   --status-stopped-border: #D1D5DB;
 
+  --status-scheduled-fg: #7C3AED;
+  --status-scheduled-bg: #F5F3FF;
+  --status-scheduled-border: #DDD6FE;
+
   --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
   --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.08), 0 2px 4px -2px rgba(0, 0, 0, 0.06);
   --shadow-lg: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -4px rgba(0, 0, 0, 0.08);
@@ -107,6 +111,10 @@ body[data-theme="dark"] {
   --status-stopped-fg: #9CA3AF;
   --status-stopped-bg: rgba(156, 163, 175, 0.15);
   --status-stopped-border: rgba(156, 163, 175, 0.3);
+
+  --status-scheduled-fg: #C084FC;
+  --status-scheduled-bg: rgba(192, 132, 252, 0.16);
+  --status-scheduled-border: rgba(192, 132, 252, 0.35);
 
   --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.4);
   --shadow-md: 0 4px 8px -1px rgba(0, 0, 0, 0.5);

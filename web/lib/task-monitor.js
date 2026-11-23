@@ -85,6 +85,7 @@ export class TaskMonitor extends EventEmitter {
     this.entries = new Map(); // id -> entry
     this.currentSnapshot = null;
     this.timer = null;
+    this.scheduleTimer = null;
     this.watcher = null;
     this.docsWatcher = null;
     this.isScanning = false;
@@ -118,6 +119,10 @@ export class TaskMonitor extends EventEmitter {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this.scheduleTimer) {
+      clearTimeout(this.scheduleTimer);
+      this.scheduleTimer = null;
     }
     if (this.watcher) {
       try { this.watcher.close(); } catch {}
@@ -344,7 +349,7 @@ export class TaskMonitor extends EventEmitter {
     for (const entry of this.entries.values()) if (entry.run) this.evaluateEntry(entry, now);
     const snapshot = this.buildSnapshot(now, this.entries.size === 0 ? '工作目录下还没有任务卡片' : null, errors);
     for (const notification of notifications) this.notifier?.notify(notification).catch(() => {});
-
+    this.armScheduleTimer();
     return snapshot;
   }
 
@@ -454,6 +459,22 @@ export class TaskMonitor extends EventEmitter {
     this.populateParameterInputs(entry);
     if (state.stopped) { state.lastStatus = 'Stopped'; return; }
     if (this.graph.cycleTaskIds.includes(entry.id)) { state.lastStatus = 'Blocked'; entry.message = '任务依赖存在循环，已停止调度'; return; }
+    if (state.scheduledAt && Date.parse(state.scheduledAt) > now.getTime()) {
+      state.lastStatus = 'Waiting';
+      const targetDate = new Date(state.scheduledAt);
+      const diffSec = Math.max(0, Math.round((targetDate.getTime() - now.getTime()) / 1000));
+      const timeStr = `${String(targetDate.getHours()).padStart(2, '0')}:${String(targetDate.getMinutes()).padStart(2, '0')}:${String(targetDate.getSeconds()).padStart(2, '0')}`;
+      if (diffSec < 60) {
+        entry.message = `计划启动中 (${diffSec}秒后 · ${timeStr})`;
+      } else if (diffSec < 3600) {
+        entry.message = `计划启动中 (${Math.ceil(diffSec / 60)}分钟后 · ${timeStr})`;
+      } else {
+        const hours = Math.floor(diffSec / 3600);
+        const mins = Math.ceil((diffSec % 3600) / 60);
+        entry.message = `计划启动中 (${hours}小时${mins > 0 ? mins + '分' : ''}后 · ${timeStr})`;
+      }
+      return;
+    }
     if (run && !state.executionRequested) {
       if (['Failed', 'Interrupted', 'Cancelled'].includes(run.status)) {
         state.lastStatus = run.status === 'Cancelled' ? 'Stopped' : run.attempts?.at(-1)?.errorType === 'TimedOut' ? 'TimedOut' : 'Blocked';
@@ -526,6 +547,7 @@ export class TaskMonitor extends EventEmitter {
               archived: Boolean(s.Archived ?? s.archived),
               executionRequested: Boolean(s.ExecutionRequested ?? s.executionRequested),
               executionRequestId: s.ExecutionRequestId || s.executionRequestId || null,
+              scheduledAt: s.ScheduledAt || s.scheduledAt || null,
               autoTriggeredAt: s.AutoTriggeredAt || s.autoTriggeredAt || null,
               completedAt: s.CompletedAt || s.completedAt || null,
               blockedAt: s.BlockedAt || s.blockedAt || null,
@@ -574,6 +596,7 @@ export class TaskMonitor extends EventEmitter {
         Archived: entry.state.archived,
         ExecutionRequested: entry.state.executionRequested === true,
         ExecutionRequestId: entry.state.executionRequestId || null,
+        ScheduledAt: entry.state.scheduledAt || null,
         AutoTriggeredAt: entry.state.autoTriggeredAt || null,
         CompletedAt: entry.state.completedAt,
         BlockedAt: entry.state.blockedAt,
@@ -605,6 +628,7 @@ export class TaskMonitor extends EventEmitter {
       started: false,
       executionRequested: false,
       executionRequestId: null,
+      scheduledAt: null,
       autoTriggeredAt: null,
       archived: false,
       completedAt: null,
@@ -656,6 +680,8 @@ export class TaskMonitor extends EventEmitter {
           stopped: false,
           started: false,
           startRequired: false,
+          scheduledAt: null,
+          isScheduled: false,
           blockedBy: [],
           autoStart: true,
           dependsOn: [],
@@ -692,10 +718,24 @@ export class TaskMonitor extends EventEmitter {
       const card = entry.card;
       const state = entry.state;
       const snapshot = state.snapshot;
+      const isScheduled = Boolean(state.scheduledAt && Date.parse(state.scheduledAt) > scannedAt.getTime());
 
       let progressText = '等待中';
       if (state.stopped) {
         progressText = '已手动停止';
+      } else if (isScheduled) {
+        const targetDate = new Date(state.scheduledAt);
+        const diffSec = Math.max(0, Math.round((targetDate.getTime() - scannedAt.getTime()) / 1000));
+        const timeStr = `${String(targetDate.getHours()).padStart(2, '0')}:${String(targetDate.getMinutes()).padStart(2, '0')}:${String(targetDate.getSeconds()).padStart(2, '0')}`;
+        if (diffSec < 60) {
+          progressText = `计划启动中 (${diffSec}秒后 · ${timeStr})`;
+        } else if (diffSec < 3600) {
+          progressText = `计划启动中 (${Math.ceil(diffSec / 60)}分钟后 · ${timeStr})`;
+        } else {
+          const hours = Math.floor(diffSec / 3600);
+          const mins = Math.ceil((diffSec % 3600) / 60);
+          progressText = `计划启动中 (${hours}小时${mins > 0 ? mins + '分' : ''}后 · ${timeStr})`;
+        }
       } else if (entry.startRequired) {
         progressText = '尚未启动';
       } else if (entry.blockedBy?.length) {
@@ -723,6 +763,8 @@ export class TaskMonitor extends EventEmitter {
         stopped: state.stopped,
         started: state.started === true,
         startRequired: entry.startRequired === true,
+        scheduledAt: state.scheduledAt || null,
+        isScheduled,
         blockedBy: entry.blockedBy || [],
         autoStart: card.autoStartConfigured === false ? true : card.autoStart === true,
         dependsOn: this.graph.parentsMap[card.id] || [],
@@ -790,8 +832,10 @@ export class TaskMonitor extends EventEmitter {
     const entry = this.findEntry(id);
     if (!entry) return this.currentSnapshot;
     entry.state.stopped = true; entry.state.executionRequested = false;
+    entry.state.scheduledAt = null;
     this.runs.cancel(this.getSettings().workDirectory, entry.id);
     this.saveState(entry, this.getSettings().workDirectory);
+    this.armScheduleTimer();
     return this.refresh();
   }
 
@@ -811,13 +855,104 @@ export class TaskMonitor extends EventEmitter {
       if (latest && ACTIVE_RUN_STATUSES.has(latest.status)) continue;
       if (!retry && entry.state.lastStatus === 'Completed') continue;
       entry.state.started = true; entry.state.stopped = false;
+      entry.state.scheduledAt = null;
       entry.state.watchStartedAt = new Date().toISOString();
       if (this.safeExecFn) entry.state.executionRequested = true;
       entry.state.executionRequestId = crypto.randomUUID();
       this.resetTerminal(entry.state);
       this.saveState(entry, settings.workDirectory);
     }
+    this.armScheduleTimer();
     return this.refresh();
+  }
+
+  async scheduleTasks(ids, { scheduledAt, delayMinutes, delaySeconds } = {}) {
+    await this.refresh();
+    const settings = this.getSettings();
+    let targetTimeMs = null;
+    const nowMs = Date.now();
+    if (typeof delaySeconds === 'number' && !Number.isNaN(delaySeconds) && delaySeconds > 0) {
+      targetTimeMs = nowMs + Math.round(delaySeconds * 1000);
+    } else if (typeof delayMinutes === 'number' && !Number.isNaN(delayMinutes) && delayMinutes > 0) {
+      targetTimeMs = nowMs + Math.round(delayMinutes * 60 * 1000);
+    } else if (scheduledAt) {
+      const parsed = Date.parse(scheduledAt);
+      if (Number.isNaN(parsed)) {
+        throw new Error('无效的定时启动时间格式');
+      }
+      if (parsed <= nowMs) {
+        throw new Error('定时启动时间必须是未来的时间');
+      }
+      targetTimeMs = parsed;
+    } else {
+      throw new Error('未指定有效的定时或延时启动参数');
+    }
+
+    const targetIso = new Date(targetTimeMs).toISOString();
+    const targetIds = Array.isArray(ids) ? ids : [ids];
+    if (targetIds.length === 0) {
+      throw new Error('请至少选择一个任务卡片');
+    }
+    for (const id of new Set(targetIds)) {
+      const entry = this.findEntry(id);
+      if (!entry) continue;
+      const latest = this.runs.latest(settings.workDirectory, entry.id);
+      if (latest && ACTIVE_RUN_STATUSES.has(latest.status)) continue;
+      entry.state.scheduledAt = targetIso;
+      entry.state.stopped = false;
+      entry.state.started = false;
+      entry.state.executionRequested = false;
+      this.resetTerminal(entry.state);
+      this.saveState(entry, settings.workDirectory);
+    }
+    this.armScheduleTimer();
+    return this.refresh();
+  }
+
+  async cancelScheduleTasks(ids) {
+    await this.refresh();
+    const settings = this.getSettings();
+    const targetIds = Array.isArray(ids) ? ids : [ids];
+    for (const id of new Set(targetIds)) {
+      const entry = this.findEntry(id);
+      if (!entry) continue;
+      if (entry.state.scheduledAt) {
+        entry.state.scheduledAt = null;
+        this.saveState(entry, settings.workDirectory);
+      }
+    }
+    this.armScheduleTimer();
+    return this.refresh();
+  }
+
+  armScheduleTimer() {
+    if (this.scheduleTimer) {
+      clearTimeout(this.scheduleTimer);
+      this.scheduleTimer = null;
+    }
+    if (this.closed) return;
+    const now = Date.now();
+    let earliestDelta = Infinity;
+    for (const entry of this.entries.values()) {
+      if (!entry.card || entry.state.stopped || !entry.state.scheduledAt) continue;
+      const scheduleTime = Date.parse(entry.state.scheduledAt);
+      if (Number.isNaN(scheduleTime)) continue;
+      const delta = scheduleTime - now;
+      if (delta > 0) {
+        if (delta < earliestDelta) earliestDelta = delta;
+      } else {
+        earliestDelta = 50;
+        break;
+      }
+    }
+
+    if (earliestDelta !== Infinity) {
+      const waitMs = Math.max(50, Math.min(earliestDelta + 100, 2147483647));
+      this.scheduleTimer = setTimeout(() => {
+        if (!this.closed) this.refresh().catch(() => {});
+      }, waitMs);
+      this.scheduleTimer.unref?.();
+    }
   }
 
   async resumeTask(id) { return this.startTasks([id], { retry: true }); }
@@ -845,10 +980,28 @@ export class TaskMonitor extends EventEmitter {
   async checkAndAutoTriggerTasks(_snapshot, settings) {
     if (!this.safeExecFn) return [];
     const triggered = [];
+    const now = Date.now();
     for (const entry of this.entries.values()) {
       if (!entry.card || entry.state.stopped || this.graph.cycleTaskIds.includes(entry.id)) continue;
       const latest = this.runs.latest(settings.workDirectory, entry.id);
       if (latest && ACTIVE_RUN_STATUSES.has(latest.status)) continue;
+
+      if (entry.state.scheduledAt) {
+        const scheduleTime = Date.parse(entry.state.scheduledAt);
+        if (!Number.isNaN(scheduleTime)) {
+          if (scheduleTime > now) {
+            continue;
+          } else {
+            entry.state.scheduledAt = null;
+            entry.state.executionRequested = true;
+            entry.state.executionRequestId = crypto.randomUUID();
+            this.resetTerminal(entry.state);
+          }
+        } else {
+          entry.state.scheduledAt = null;
+        }
+      }
+
       const requested = entry.state.executionRequested;
       const auto = (entry.card.autoTrigger || settings.autoTriggerOnParentDone) && (this.graph.parentsMap[entry.id] || []).length;
       if (!requested && (!auto || latest || entry.state.autoTriggeredAt || entry.state.lastStatus === 'Completed')) continue;

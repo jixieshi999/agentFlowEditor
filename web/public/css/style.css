@@ -888,6 +888,7 @@ html, body {
 .status-blocked { color: var(--status-blocked-fg); background-color: var(--status-blocked-bg); border-color: var(--status-blocked-border); }
 .status-timeout { color: var(--status-timeout-fg); background-color: var(--status-timeout-bg); border-color: var(--status-timeout-border); }
 .status-stopped { color: var(--status-stopped-fg); background-color: var(--status-stopped-bg); border-color: var(--status-stopped-border); }
+.status-scheduled { color: var(--status-scheduled-fg); background-color: var(--status-scheduled-bg); border-color: var(--status-scheduled-border); }
 .status-invalid { color: #EF4444; background-color: rgba(239, 68, 68, 0.1); border-color: rgba(239, 68, 68, 0.3); }
 
 .task-title {
@@ -2375,6 +2376,111 @@ html, body {
   background: var(--bg-card);
   overflow-y: auto;
   max-height: 520px;
+}
+
+/* Schedule Modal & Controls */
+.schedule-tabs {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--border-color);
+  padding-bottom: 8px;
+}
+
+.schedule-tab-btn {
+  padding: 6px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.schedule-tab-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.schedule-tab-btn.active {
+  background: var(--primary-subtle);
+  color: var(--primary);
+  border-color: var(--primary);
+  font-weight: 600;
+}
+
+.schedule-quick-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+  margin-bottom: 16px;
+}
+
+.schedule-preset-btn {
+  padding: 5px 12px;
+  font-size: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.schedule-preset-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.schedule-preset-btn.active {
+  background: var(--primary-subtle);
+  border-color: var(--primary);
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.schedule-preview-box {
+  background: var(--bg-app);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+  margin-top: 14px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.schedule-preview-time {
+  font-weight: 700;
+  color: var(--status-scheduled-fg);
+  font-size: 14px;
+}
+
+.task-scheduled-box {
+  background: var(--status-scheduled-bg);
+  border: 1px solid var(--status-scheduled-border);
+  color: var(--status-scheduled-fg);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.btn-cancel-schedule {
+  color: var(--status-scheduled-fg);
+  border-color: var(--status-scheduled-border);
+  background: transparent;
+}
+.btn-cancel-schedule:hover {
+  background: var(--status-scheduled-bg);
 }
 
 
