@@ -81,6 +81,11 @@ describe('i18n Localization & Bilingual Support Tests', () => {
     assert.match(html, /data-i18n="btn\.toggleLang"/, 'btn-toggle-lang should have data-i18n attribute');
     assert.match(html, /data-i18n="stat\.all"/, 'stat cards should have data-i18n attribute');
     assert.match(html, /data-i18n="table\.title"/, 'table headers should have data-i18n attribute');
+    assert.match(html, /data-i18n="sidebar\.title"/, 'sidebar header must have data-i18n="sidebar.title" attribute');
+    assert.match(html, /data-i18n="filter\.allSources"/, 'filter-source must have data-i18n="filter.allSources" attribute');
+    assert.match(html, /data-i18n="settings\.modalTitle"/, 'settings modal must have data-i18n="settings.modalTitle" attribute');
+    assert.match(html, /data-i18n="settings\.tabGeneral"/, 'settings modal tabs must have data-i18n attributes');
+    assert.match(html, /data-i18n="settings\.agentsTitle"/, 'settings agents section must have data-i18n attributes');
   });
 
   test('Root README and English README exist and cross-link each other', () => {

@@ -167,14 +167,14 @@ describe('Task Scheduling & Delayed Execution Unit Tests', () => {
   test('automatic triggering: executes task once scheduled time arrives via timer', async () => {
     await monitor.refresh();
 
-    // Schedule with a very small delay (200ms)
-    await monitor.scheduleTasks(['task-sched-01'], { delaySeconds: 0.2 });
+    // Schedule with a small delay (500ms)
+    await monitor.scheduleTasks(['task-sched-01'], { delaySeconds: 0.5 });
 
     let task = monitor.currentSnapshot.tasks.find(t => t.id === 'task-sched-01');
     assert.equal(task.isScheduled, true);
 
-    // Wait for the scheduled timer to fire (approx 350ms)
-    await new Promise(resolve => setTimeout(resolve, 450));
+    // Wait for the scheduled timer to fire (approx 750ms)
+    await new Promise(resolve => setTimeout(resolve, 750));
     await monitor.refresh();
 
     task = monitor.currentSnapshot.tasks.find(t => t.id === 'task-sched-01');

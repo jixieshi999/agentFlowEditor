@@ -85,6 +85,7 @@ class AgentTaskBoardApp {
     _onLanguageChange((lang) => {
       this.currentLang = lang;
       this.initTheme();
+      this.updateSourceFilterOptions();
       if (this.snapshot) {
         this.renderStats();
         this.renderTasks();
@@ -95,6 +96,10 @@ class AgentTaskBoardApp {
       }
       this.renderStatusFilterDropdown();
       this.renderSidebar();
+      if (this._cachedAgentsList) {
+        this.renderAgentsTable(this._cachedAgentsList);
+      }
+      this.updateProxyPreview();
       showToast(lang === 'en' ? 'Switched to English' : '已切换至中文');
     });
 
@@ -239,7 +244,7 @@ class AgentTaskBoardApp {
   }
 
   renderSidebar() {
-    const isEn = getLanguage() === 'en';
+    const isEn = _getLanguage() === 'en';
     const listEl = document.getElementById('sidebar-dir-list');
     const countEl = document.getElementById('sidebar-dir-count');
     const currentPathEl = document.getElementById('sidebar-current-path');
@@ -1022,32 +1027,32 @@ class AgentTaskBoardApp {
     };
 
     const statusDefs = [
-      { id: 'waiting', label: t('stat.waiting'), icon: '⏳', color: 'var(--status-waiting-fg)' },
-      { id: 'running', label: t('stat.running'), icon: '🚀', color: 'var(--status-running-fg)' },
-      { id: 'stale', label: t('stat.stale'), icon: '⚠️', color: 'var(--status-stale-fg)' },
-      { id: 'completed', label: t('stat.completed'), icon: '✅', color: 'var(--status-completed-fg)' },
-      { id: 'blocked', label: t('stat.blocked'), icon: '🛑', color: 'var(--status-blocked-fg)' },
-      { id: 'timeout', label: t('stat.timeout'), icon: '⏰', color: 'var(--status-timeout-fg)' },
-      { id: 'stopped', label: t('stat.stopped'), icon: '⏹️', color: 'var(--status-stopped-fg)' }
+      { id: 'waiting', label: _t('stat.waiting'), icon: '⏳', color: 'var(--status-waiting-fg)' },
+      { id: 'running', label: _t('stat.running'), icon: '🚀', color: 'var(--status-running-fg)' },
+      { id: 'stale', label: _t('stat.stale'), icon: '⚠️', color: 'var(--status-stale-fg)' },
+      { id: 'completed', label: _t('stat.completed'), icon: '✅', color: 'var(--status-completed-fg)' },
+      { id: 'blocked', label: _t('stat.blocked'), icon: '🛑', color: 'var(--status-blocked-fg)' },
+      { id: 'timeout', label: _t('stat.timeout'), icon: '⏰', color: 'var(--status-timeout-fg)' },
+      { id: 'stopped', label: _t('stat.stopped'), icon: '⏹️', color: 'var(--status-stopped-fg)' }
     ];
 
     if (labelEl) {
       if (count === 0) {
-        labelEl.textContent = t('filter.allStatus');
+        labelEl.textContent = _t('filter.allStatus');
       } else if (count === 1) {
         const singleId = [...this.selectedStatuses][0];
         const match = statusDefs.find(s => s.id === singleId);
-        labelEl.textContent = match ? `${match.icon} ${match.label}` : (getLanguage() === 'en' ? 'Status Filter' : '状态筛选');
+        labelEl.textContent = match ? `${match.icon} ${match.label}` : (_getLanguage() === 'en' ? 'Status Filter' : '状态筛选');
       } else {
-        labelEl.textContent = getLanguage() === 'en' ? `${count} statuses` : `已选 ${count} 种状态`;
+        labelEl.textContent = _getLanguage() === 'en' ? `${count} statuses` : `已选 ${count} 种状态`;
       }
     }
 
     if (summaryEl) {
       if (count === 0) {
-        summaryEl.textContent = t('filter.showAllStatus');
+        summaryEl.textContent = _t('filter.showAllStatus');
       } else {
-        summaryEl.textContent = getLanguage() === 'en' ? `Filtered by ${count} statuses` : `已筛选 ${count} 种状态`;
+        summaryEl.textContent = _getLanguage() === 'en' ? `Filtered by ${count} statuses` : `已筛选 ${count} 种状态`;
       }
     }
 
@@ -1082,7 +1087,8 @@ class AgentTaskBoardApp {
     for (const src of sources) {
       const opt = document.createElement('option');
       opt.value = src;
-      opt.textContent = src === 'all' ? '全部来源' : src;
+      opt.textContent = src === 'all' ? _t('filter.allSources') : src;
+      if (src === 'all') opt.setAttribute('data-i18n', 'filter.allSources');
       if (src === currentVal) opt.selected = true;
       select.appendChild(opt);
     }
@@ -1213,7 +1219,7 @@ class AgentTaskBoardApp {
           ${connections.outgoing.length ? `<span>↧ ${escapeHtml(connections.outgoing.join('、'))}</span>` : ''}
         </div>` : '';
 
-    const isEn = getLanguage() === 'en';
+    const isEn = _getLanguage() === 'en';
     return `
       <div class="task-card ${t.archived ? 'archived' : ''}" data-id="${escapeHtml(t.id)}" draggable="true">
         <div class="task-port task-port-in" data-task-port="in" data-id="${escapeHtml(t.id)}" draggable="false" title="${isEn ? 'In: Upstream tasks connect here' : '接入：前置任务连接到此处'}">${isEn ? '↥ In' : '↥ 接入'}</div>
@@ -1286,7 +1292,7 @@ class AgentTaskBoardApp {
   }
 
   renderTaskTableRowHtml(t) {
-    const isEn = getLanguage() === 'en';
+    const isEn = _getLanguage() === 'en';
     const isScheduled = Boolean(t.scheduledAt && Date.parse(t.scheduledAt) > Date.now());
     const statusClass = isScheduled ? 'status-scheduled' : `status-${t.status.toLowerCase()}`;
     const statusText = this.getTaskStatusLabel(t);
@@ -1653,7 +1659,7 @@ class AgentTaskBoardApp {
             const statusText = this.getTaskStatusLabel(t);
             const myParents = parentsMap[t.id] || [];
 
-            const isEn = getLanguage() === 'en';
+            const isEn = _getLanguage() === 'en';
             const isSelected = this.selectedCanvasTaskIds.has(t.id) || this.selectedTaskIds.has(t.id);
             return `
               <div class="canvas-node-card ${isSelected ? 'is-selected' : ''}" draggable="true" data-id="${escapeHtml(t.id)}" data-layer="${layerIdx}">
@@ -2958,24 +2964,24 @@ class AgentTaskBoardApp {
   }
 
   getTaskStatusLabel(task) {
-    if (task.stopped) return t('stat.stopped');
+    if (task.stopped) return _t('stat.stopped');
     if (task.scheduledAt && Date.parse(task.scheduledAt) > Date.now()) {
-      return t('stat.scheduled');
+      return _t('stat.scheduled');
     }
     return task.execution?.label || this.getStatusLabel(task.status, task.stopped);
   }
 
   getStatusLabel(status, isStopped) {
-    if (isStopped) return t('stat.stopped');
+    if (isStopped) return _t('stat.stopped');
     const map = {
-      Waiting: t('stat.waiting'),
-      Running: t('stat.running'),
-      Stale: t('stat.stale'),
-      Completed: t('stat.completed'),
-      Blocked: t('stat.blocked'),
-      TimedOut: t('stat.timeout'),
-      Stopped: t('stat.stopped'),
-      Invalid: t('stat.invalid')
+      Waiting: _t('stat.waiting'),
+      Running: _t('stat.running'),
+      Stale: _t('stat.stale'),
+      Completed: _t('stat.completed'),
+      Blocked: _t('stat.blocked'),
+      TimedOut: _t('stat.timeout'),
+      Stopped: _t('stat.stopped'),
+      Invalid: _t('stat.invalid')
     };
     return map[status] || status;
   }
@@ -3032,7 +3038,7 @@ class AgentTaskBoardApp {
     const t = this.activeTask.task;
 
     if (tabName === 'overview') {
-      const isEn = getLanguage() === 'en';
+      const isEn = _getLanguage() === 'en';
       const isScheduled = Boolean(t.scheduledAt && Date.parse(t.scheduledAt) > Date.now());
       const statusText = this.getTaskStatusLabel(t);
       const statusClass = isScheduled ? 'status-scheduled' : `status-${t.status.toLowerCase()}`;
@@ -3133,7 +3139,7 @@ class AgentTaskBoardApp {
         </div>
       `;
     } else if (tabName === 'feedback') {
-      const isEn = getLanguage() === 'en';
+      const isEn = _getLanguage() === 'en';
       const content = this.activeTask.feedbackDocContent;
       if (!content) {
         container.innerHTML = `<div class="empty-state"><div class="empty-title">${isEn ? 'Feedback doc not yet generated' : '反馈文档尚未生成或不存在'}</div><p class="form-hint">${isEn ? 'Feedback content will be displayed here once Agent starts execution.' : '当 Agent 开始执行并创建反馈文档后，内容将实时展示在此。'}</p></div>`;
@@ -3273,7 +3279,7 @@ class AgentTaskBoardApp {
     const preview = exec.preview || { commandLineText: '', error: null };
     const agents = this._cachedAgentsList || [];
 
-    const isEn = getLanguage() === 'en';
+    const isEn = _getLanguage() === 'en';
     const sourceBadge = (src) => {
       if (src === 'override') return `<span class="status-badge" style="background: rgba(14, 165, 233, 0.15); color: #0284c7; border: 1px solid rgba(14, 165, 233, 0.3); font-size: 11px; padding: 1px 6px;">${isEn ? 'Override' : '单次覆盖'}</span>`;
       if (src === 'card') return `<span class="status-badge" style="background: rgba(16, 185, 129, 0.15); color: #059669; border: 1px solid rgba(16, 185, 129, 0.3); font-size: 11px; padding: 1px 6px;">${isEn ? 'Card' : '卡片配置'}</span>`;
@@ -4111,25 +4117,26 @@ class AgentTaskBoardApp {
   }
 
   updateProxyPreview() {
+    const isEn = _getLanguage() === 'en';
     const chk = document.getElementById('cfg-proxy-enabled');
     const enabled = Boolean(chk?.checked);
     const http = document.getElementById('cfg-proxy-http')?.value?.trim() || '';
-    const https = document.getElementById('cfg-proxy-https')?.value?.trim() || (http ? `${http} (自动复用 HTTP)` : '');
+    const https = document.getElementById('cfg-proxy-https')?.value?.trim() || (http ? (isEn ? `${http} (Auto reuse HTTP)` : `${http} (自动复用 HTTP)`) : '');
     const all = document.getElementById('cfg-proxy-all')?.value?.trim() || '';
     const no = document.getElementById('cfg-proxy-no')?.value?.trim() || 'localhost,127.0.0.1,::1';
 
     const pill = document.getElementById('proxy-status-pill');
     if (pill) {
       if (enabled && (http || all)) {
-        pill.textContent = '✅ 代理已开启';
+        pill.textContent = isEn ? '✅ Proxy Enabled' : '✅ 代理已开启';
         pill.style.background = 'rgba(16, 185, 129, 0.15)';
         pill.style.color = '#059669';
       } else if (enabled) {
-        pill.textContent = '⚠️ 请填写代理地址';
+        pill.textContent = isEn ? '⚠️ Proxy Address Required' : '⚠️ 请填写代理地址';
         pill.style.background = 'rgba(245, 158, 11, 0.15)';
         pill.style.color = '#d97706';
       } else {
-        pill.textContent = '未启用代理';
+        pill.textContent = isEn ? 'Proxy Disabled' : '未启用代理';
         pill.style.background = 'rgba(107, 114, 128, 0.15)';
         pill.style.color = '#6b7280';
       }
@@ -4138,10 +4145,10 @@ class AgentTaskBoardApp {
     const generalHint = document.getElementById('general-proxy-status-hint');
     if (generalHint) {
       if (enabled && http) {
-        generalHint.textContent = `当前状态：已启用 (${http})`;
+        generalHint.textContent = isEn ? `Current Status: Enabled (${http})` : `当前状态：已启用 (${http})`;
         generalHint.style.color = '#059669';
       } else {
-        generalHint.textContent = '当前状态：未启用代理';
+        generalHint.textContent = isEn ? 'Current Status: Proxy Disabled' : '当前状态：未启用代理';
         generalHint.style.color = 'var(--text-muted)';
       }
     }
@@ -4149,12 +4156,16 @@ class AgentTaskBoardApp {
     const previewEl = document.getElementById('proxy-env-code-preview');
     if (previewEl) {
       if (!enabled) {
-        previewEl.textContent = '【未启用代理】看板启动 Agent CLI 时将直接连接网络，不注入额外代理环境变量。';
+        previewEl.textContent = isEn
+          ? '[Proxy Disabled] When launching Agent CLI, the board connects directly without proxy.'
+          : '【未启用代理】看板启动 Agent CLI 时将直接连接网络，不注入额外代理环境变量。';
       } else if (!http && !all) {
-        previewEl.textContent = '【已启用代理，但尚未输入代理地址】请在上方输入 HTTP 代理或 SOCKS5 代理地址。';
+        previewEl.textContent = isEn
+          ? '[Proxy Enabled, but no address specified] Please enter HTTP or SOCKS5 proxy address above.'
+          : '【已启用代理，但尚未输入代理地址】请在上方输入 HTTP 代理或 SOCKS5 代理地址。';
       } else {
         const lines = [
-          '# 看板启动 Agent CLI 进程时自动注入的环境变量：',
+          isEn ? '# Environment variables automatically injected when launching Agent CLI:' : '# 看板启动 Agent CLI 进程时自动注入的环境变量：',
           http ? `HTTP_PROXY=${http}` : '',
           http ? `http_proxy=${http}` : '',
           (https && https !== http) ? `HTTPS_PROXY=${https}` : (http ? `HTTPS_PROXY=${http}` : ''),
@@ -4164,10 +4175,10 @@ class AgentTaskBoardApp {
           no ? `NO_PROXY=${no}` : '',
           no ? `no_proxy=${no}` : '',
           '',
-          '# 终端手动执行时前置代理命令示例：',
-          `CMD:        ${this.generateProxyCommandText('cmd', 'agy "任务提示词"')}`,
-          `PowerShell: ${this.generateProxyCommandText('powershell', 'agy "任务提示词"')}`,
-          `Bash:       ${this.generateProxyCommandText('bash', 'agy "任务提示词"')}`
+          isEn ? '# Terminal command examples with proxy prefix:' : '# 终端手动执行时前置代理命令示例：',
+          `CMD:        ${this.generateProxyCommandText('cmd', 'agy "prompt"')}`,
+          `PowerShell: ${this.generateProxyCommandText('powershell', 'agy "prompt"')}`,
+          `Bash:       ${this.generateProxyCommandText('bash', 'agy "prompt"')}`
         ].filter(Boolean);
         previewEl.textContent = lines.join('\n');
       }
@@ -4333,23 +4344,24 @@ class AgentTaskBoardApp {
       const method = forceDetect ? 'POST' : 'GET';
       const res = await fetch(url, { method });
       if (!res.ok) {
-        tbody.innerHTML = '<tr><td colspan="5" style="text-align: center; color: #dc2626; padding: 18px;">加载 Agent 列表失败</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="5" style="text-align: center; color: #dc2626; padding: 18px;">' + (_getLanguage() === 'en' ? 'Failed to load Agent list' : '加载 Agent 列表失败') + '</td></tr>';
         return;
       }
       const data = await res.json();
       this._wingetInfo = data.winget || { available: false, version: null };
       this.renderAgentsTable(data.agents || []);
     } catch {
-      tbody.innerHTML = '<tr><td colspan="5" style="text-align: center; color: #dc2626; padding: 18px;">网络异常，无法获取 Agent 状态</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="5" style="text-align: center; color: #dc2626; padding: 18px;">' + (_getLanguage() === 'en' ? 'Network error, cannot fetch Agent status' : '网络异常，无法获取 Agent 状态') + '</td></tr>';
     }
   }
 
   renderAgentsTable(agents) {
+    const isEn = _getLanguage() === 'en';
     const tbody = document.getElementById('agents-table-body');
     if (!tbody) return;
 
     if (!agents || agents.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="5" style="text-align: center; color: var(--text-muted); padding: 18px;">暂无 Agent 注册表数据</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="5" style="text-align: center; color: var(--text-muted); padding: 18px;">' + (isEn ? 'No Agent registry data' : '暂无 Agent 注册表数据') + '</td></tr>';
       return;
     }
 
@@ -4359,15 +4371,15 @@ class AgentTaskBoardApp {
     const rows = agents.map(agent => {
       let statusBadge = '';
       if (agent.status === 'installed') {
-        statusBadge = '<span class="status-badge" style="background: rgba(16, 185, 129, 0.15); color: #059669; border: 1px solid rgba(16, 185, 129, 0.3);">✔ 已安装</span>';
+        statusBadge = `<span class="status-badge" style="background: rgba(16, 185, 129, 0.15); color: #059669; border: 1px solid rgba(16, 185, 129, 0.3);">${isEn ? '✔ Installed' : '✔ 已安装'}</span>`;
       } else if (agent.status === 'not_installed') {
-        statusBadge = '<span class="status-badge" style="background: rgba(107, 114, 128, 0.15); color: #6b7280; border: 1px solid rgba(107, 114, 128, 0.3);">未安装</span>';
+        statusBadge = `<span class="status-badge" style="background: rgba(107, 114, 128, 0.15); color: #6b7280; border: 1px solid rgba(107, 114, 128, 0.3);">${isEn ? 'Not Installed' : '未安装'}</span>`;
       } else if (agent.status === 'unconfigured') {
-        statusBadge = '<span class="status-badge" style="background: rgba(245, 158, 11, 0.15); color: #d97706; border: 1px solid rgba(245, 158, 11, 0.3);">需手动配置</span>';
+        statusBadge = `<span class="status-badge" style="background: rgba(245, 158, 11, 0.15); color: #d97706; border: 1px solid rgba(245, 158, 11, 0.3);">${isEn ? 'Configure Manually' : '需手动配置'}</span>`;
       } else if (agent.status === 'failed') {
-        statusBadge = `<span class="status-badge" style="background: rgba(239, 68, 68, 0.15); color: #dc2626; border: 1px solid rgba(239, 68, 68, 0.3);" title="${escapeHtml(agent.error || '检测失败')}">✕ 检测失败</span>`;
+        statusBadge = `<span class="status-badge" style="background: rgba(239, 68, 68, 0.15); color: #dc2626; border: 1px solid rgba(239, 68, 68, 0.3);" title="${escapeHtml(agent.error || (isEn ? 'Detection failed' : '检测失败'))}">${isEn ? '✕ Failed' : '✕ 检测失败'}</span>`;
       } else {
-        statusBadge = '<span class="status-badge" style="background: rgba(59, 130, 246, 0.15); color: #2563eb; border: 1px solid rgba(59, 130, 246, 0.3);">⏳ 待检测</span>';
+        statusBadge = `<span class="status-badge" style="background: rgba(59, 130, 246, 0.15); color: #2563eb; border: 1px solid rgba(59, 130, 246, 0.3);">${isEn ? '⏳ Pending' : '⏳ 待检测'}</span>`;
       }
 
       let pathCell = '';
@@ -4375,7 +4387,7 @@ class AgentTaskBoardApp {
         pathCell = `
           <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
             <code style="font-size: 11px; word-break: break-all;">${escapeHtml(agent.path)}</code>
-            ${agent.isCustom ? '<span style="font-size: 10px; background: rgba(99, 102, 241, 0.12); color: #4f46e5; padding: 1px 4px; border-radius: 3px; font-weight: 500;">手动指定</span>' : ''}
+            ${agent.isCustom ? `<span style="font-size: 10px; background: rgba(99, 102, 241, 0.12); color: #4f46e5; padding: 1px 4px; border-radius: 3px; font-weight: 500;">${isEn ? 'Custom' : '手动指定'}</span>` : ''}
           </div>
         `;
       } else {
@@ -4393,18 +4405,24 @@ class AgentTaskBoardApp {
       let installBtnHtml = '';
       if (agent.status === 'not_installed' && agent.wingetId) {
         if (wingetAvail) {
-          installBtnHtml = `<button type="button" class="btn btn-sm btn-primary btn-install-agent" data-id="${escapeHtml(agent.id)}" title="通过 winget 安装该 Agent CLI">⬇️ 安装</button>`;
+          installBtnHtml = `<button type="button" class="btn btn-sm btn-primary btn-install-agent" data-id="${escapeHtml(agent.id)}" title="${isEn ? 'Install this Agent CLI via winget' : '通过 winget 安装该 Agent CLI'}">${isEn ? '⬇️ Install' : '⬇️ 安装'}</button>`;
         } else {
-          installBtnHtml = `<button type="button" class="btn btn-sm btn-install-agent" disabled title="未检测到 winget，请手动安装">⬇️ 安装</button>`;
+          installBtnHtml = `<button type="button" class="btn btn-sm btn-install-agent" disabled title="${isEn ? 'winget not detected, please install manually' : '未检测到 winget，请手动安装'}">${isEn ? '⬇️ Install' : '⬇️ 安装'}</button>`;
         }
       }
+
+      const cmdLabel = isEn ? 'Cmd' : '命令';
+      const detectTitle = isEn ? 'Re-detect this Agent' : '重新检测该 Agent';
+      const detectLabel = isEn ? '🔄 Detect' : '🔄 检测';
+      const pathTitle = isEn ? 'Specify local executable absolute path' : '指定本地可执行文件绝对路径';
+      const pathLabel = isEn ? '⚙️ Path' : '⚙️ 路径';
 
       return `
         <tr data-agent-id="${escapeHtml(agent.id)}">
           <td>
             <div style="font-weight: 600; font-size: 13px;">${escapeHtml(agent.name)}</div>
             <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">
-              <code>${escapeHtml(agent.id)}</code>${agent.command ? ` · 命令: <code>${escapeHtml(agent.command)}</code>` : ''}
+              <code>${escapeHtml(agent.id)}</code>${agent.command ? ` · ${cmdLabel}: <code>${escapeHtml(agent.command)}</code>` : ''}
             </div>
           </td>
           <td>${statusBadge}</td>
@@ -4413,8 +4431,8 @@ class AgentTaskBoardApp {
           <td style="text-align: right;">
             <div style="display: flex; gap: 6px; justify-content: flex-end; align-items: center;">
               ${installBtnHtml}
-              <button type="button" class="btn btn-sm btn-detect-agent" data-id="${escapeHtml(agent.id)}" title="重新检测该 Agent">🔄 检测</button>
-              <button type="button" class="btn btn-sm btn-path-agent" data-id="${escapeHtml(agent.id)}" title="指定本地可执行文件绝对路径">⚙️ 路径</button>
+              <button type="button" class="btn btn-sm btn-detect-agent" data-id="${escapeHtml(agent.id)}" title="${detectTitle}">${detectLabel}</button>
+              <button type="button" class="btn btn-sm btn-path-agent" data-id="${escapeHtml(agent.id)}" title="${pathTitle}">${pathLabel}</button>
             </div>
           </td>
         </tr>
