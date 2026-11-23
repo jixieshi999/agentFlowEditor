@@ -1,5 +1,7 @@
 # AgentTaskBoard Web (H5 版)
 
+[简体中文](README.md) | [English](README_EN.md)
+
 基于 Node.js 原生 ES Modules 与 Server-Sent Events (SSE) 架构的轻量跨平台任务监控看板。
 
 支持电脑大屏（看板/列表双视图）与移动端（手机/平板自适应触控卡片流、下拉刷新、抽屉详情、暗黑模式），零编译打包步骤，开箱秒开。

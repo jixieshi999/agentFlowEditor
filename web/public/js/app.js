@@ -1,9 +1,18 @@
 import { SSEClient } from './sse-client.js';
 import { formatRelativeTime, formatDateTime, formatLocalDate, copyToClipboard, showToast, escapeHtml, debounce } from './utils.js';
 import { renderMarkdown } from './markdown.js';
+import { t, initLanguage, getLanguage, setLanguage, onLanguageChange, applyTranslations } from './i18n.js';
+
+const _t = typeof t !== 'undefined' ? t : (k, p = {}) => k;
+const _initLanguage = typeof initLanguage !== 'undefined' ? initLanguage : () => 'zh';
+const _getLanguage = typeof getLanguage !== 'undefined' ? getLanguage : () => 'zh';
+const _setLanguage = typeof setLanguage !== 'undefined' ? setLanguage : () => {};
+const _onLanguageChange = typeof onLanguageChange !== 'undefined' ? onLanguageChange : () => () => {};
+const _applyTranslations = typeof applyTranslations !== 'undefined' ? applyTranslations : () => {};
 
 class AgentTaskBoardApp {
   constructor() {
+    this.currentLang = _initLanguage();
     this.snapshot = null;
     this.settings = null;
     this.activeTask = null;
@@ -43,6 +52,7 @@ class AgentTaskBoardApp {
   }
 
   async init() {
+    this.initI18n();
     this.initTheme();
     this.syncDateFilterControls();
     // Sync initial view switch buttons state to match current viewMode
@@ -69,11 +79,43 @@ class AgentTaskBoardApp {
     await this.refreshTasks();
   }
 
+  initI18n() {
+    _initLanguage();
+    _applyTranslations();
+    _onLanguageChange((lang) => {
+      this.currentLang = lang;
+      this.initTheme();
+      if (this.snapshot) {
+        this.renderStats();
+        this.renderTasks();
+      }
+      if (this.activeTask) {
+        const activeTab = document.querySelector('.drawer-tab.active')?.dataset.tab || 'overview';
+        this.renderDrawerContent(activeTab);
+      }
+      this.renderStatusFilterDropdown();
+      this.renderSidebar();
+      showToast(lang === 'en' ? 'Switched to English' : '已切换至中文');
+    });
+
+    const langBtn = document.getElementById('btn-toggle-lang');
+    if (langBtn) {
+      langBtn.addEventListener('click', () => {
+        this.toggleLanguage();
+      });
+    }
+  }
+
+  toggleLanguage() {
+    const next = _getLanguage() === 'zh' ? 'en' : 'zh';
+    _setLanguage(next);
+  }
+
   initTheme() {
     document.body.setAttribute('data-theme', this.darkMode ? 'dark' : 'light');
     const themeBtn = document.getElementById('btn-toggle-theme');
     if (themeBtn) {
-      themeBtn.innerHTML = this.darkMode ? '☀️ 亮色' : '🌙 暗黑';
+      themeBtn.innerHTML = this.darkMode ? _t('btn.themeLight') : _t('btn.themeDark');
     }
   }
 
@@ -81,7 +123,7 @@ class AgentTaskBoardApp {
     this.darkMode = !this.darkMode;
     localStorage.setItem('atb_dark_mode', this.darkMode);
     this.initTheme();
-    showToast(this.darkMode ? '已切换至暗黑模式' : '已切换至亮色模式');
+    showToast(this.darkMode ? (_getLanguage() === 'en' ? 'Dark mode enabled' : '已切换至暗黑模式') : (_getLanguage() === 'en' ? 'Light mode enabled' : '已切换至亮色模式'));
   }
 
   handleConnectionStatus(status) {
@@ -91,11 +133,11 @@ class AgentTaskBoardApp {
 
     dot.className = `status-dot ${status}`;
     if (status === 'connected') {
-      label.textContent = '实时同步中';
+      label.textContent = _t('conn.connected');
     } else if (status === 'connecting') {
-      label.textContent = '连接中...';
+      label.textContent = _t('conn.connecting');
     } else {
-      label.textContent = '重连中...';
+      label.textContent = _t('conn.disconnected');
     }
   }
 
@@ -197,13 +239,14 @@ class AgentTaskBoardApp {
   }
 
   renderSidebar() {
+    const isEn = getLanguage() === 'en';
     const listEl = document.getElementById('sidebar-dir-list');
     const countEl = document.getElementById('sidebar-dir-count');
     const currentPathEl = document.getElementById('sidebar-current-path');
 
     if (countEl) countEl.textContent = this.directories.length;
     if (currentPathEl) {
-      currentPathEl.textContent = this.currentDirectory || '未选择工作目录';
+      currentPathEl.textContent = this.currentDirectory || (isEn ? 'No directory selected' : '未选择工作目录');
       currentPathEl.title = this.currentDirectory || '';
     }
 
@@ -212,7 +255,7 @@ class AgentTaskBoardApp {
     if (this.directories.length === 0) {
       listEl.innerHTML = `
         <div class="empty-state" style="padding: 24px 10px; border-style: none;">
-          <p class="form-hint" style="text-align: center;">暂无工作目录<br>请点击上方“➕ 添加”</p>
+          <p class="form-hint" style="text-align: center;">${isEn ? 'No work directories yet<br>Click "+ Add" above' : '暂无工作目录<br>请点击上方“➕ 添加”'}</p>
         </div>
       `;
       return;
@@ -227,14 +270,14 @@ class AgentTaskBoardApp {
           <div class="dir-item-header">
             <span class="dir-item-name" title="${escapeHtml(item.path)}">
               📁 ${escapeHtml(displayName)}
-              ${item.alias ? '<span class="alias-badge">别名</span>' : ''}
+              ${item.alias ? `<span class="alias-badge">${isEn ? 'Alias' : '别名'}</span>` : ''}
             </span>
             <div class="dir-item-actions">
-              <button class="btn-del-dir" title="从列表移除此目录" data-path="${escapeHtml(item.path)}">✕</button>
+              <button class="btn-del-dir" title="${isEn ? 'Remove from list' : '从列表移除此目录'}" data-path="${escapeHtml(item.path)}">✕</button>
             </div>
           </div>
           <div class="dir-item-path" title="${escapeHtml(item.path)}">${escapeHtml(item.path)}</div>
-          ${isNotFound ? `<div class="dir-item-badge-missing">⚠️ 目录不存在</div>` : ''}
+          ${isNotFound ? `<div class="dir-item-badge-missing">⚠️ ${isEn ? 'Directory not found' : '目录不存在'}</div>` : ''}
         </div>
       `;
     }).join('');
@@ -979,32 +1022,32 @@ class AgentTaskBoardApp {
     };
 
     const statusDefs = [
-      { id: 'waiting', label: '等待中', icon: '⏳', color: 'var(--status-waiting-fg)' },
-      { id: 'running', label: '执行中', icon: '🚀', color: 'var(--status-running-fg)' },
-      { id: 'stale', label: '可能停滞', icon: '⚠️', color: 'var(--status-stale-fg)' },
-      { id: 'completed', label: '已完成', icon: '✅', color: 'var(--status-completed-fg)' },
-      { id: 'blocked', label: '已阻塞', icon: '🛑', color: 'var(--status-blocked-fg)' },
-      { id: 'timeout', label: '已超时', icon: '⏰', color: 'var(--status-timeout-fg)' },
-      { id: 'stopped', label: '已停止', icon: '⏹️', color: 'var(--status-stopped-fg)' }
+      { id: 'waiting', label: t('stat.waiting'), icon: '⏳', color: 'var(--status-waiting-fg)' },
+      { id: 'running', label: t('stat.running'), icon: '🚀', color: 'var(--status-running-fg)' },
+      { id: 'stale', label: t('stat.stale'), icon: '⚠️', color: 'var(--status-stale-fg)' },
+      { id: 'completed', label: t('stat.completed'), icon: '✅', color: 'var(--status-completed-fg)' },
+      { id: 'blocked', label: t('stat.blocked'), icon: '🛑', color: 'var(--status-blocked-fg)' },
+      { id: 'timeout', label: t('stat.timeout'), icon: '⏰', color: 'var(--status-timeout-fg)' },
+      { id: 'stopped', label: t('stat.stopped'), icon: '⏹️', color: 'var(--status-stopped-fg)' }
     ];
 
     if (labelEl) {
       if (count === 0) {
-        labelEl.textContent = '全部状态';
+        labelEl.textContent = t('filter.allStatus');
       } else if (count === 1) {
         const singleId = [...this.selectedStatuses][0];
         const match = statusDefs.find(s => s.id === singleId);
-        labelEl.textContent = match ? `${match.icon} ${match.label}` : '状态筛选';
+        labelEl.textContent = match ? `${match.icon} ${match.label}` : (getLanguage() === 'en' ? 'Status Filter' : '状态筛选');
       } else {
-        labelEl.textContent = `已选 ${count} 种状态`;
+        labelEl.textContent = getLanguage() === 'en' ? `${count} statuses` : `已选 ${count} 种状态`;
       }
     }
 
     if (summaryEl) {
       if (count === 0) {
-        summaryEl.textContent = '显示全部状态';
+        summaryEl.textContent = t('filter.showAllStatus');
       } else {
-        summaryEl.textContent = `已筛选 ${count} 种状态`;
+        summaryEl.textContent = getLanguage() === 'en' ? `Filtered by ${count} statuses` : `已筛选 ${count} 种状态`;
       }
     }
 
@@ -1170,11 +1213,12 @@ class AgentTaskBoardApp {
           ${connections.outgoing.length ? `<span>↧ ${escapeHtml(connections.outgoing.join('、'))}</span>` : ''}
         </div>` : '';
 
+    const isEn = getLanguage() === 'en';
     return `
       <div class="task-card ${t.archived ? 'archived' : ''}" data-id="${escapeHtml(t.id)}" draggable="true">
-        <div class="task-port task-port-in" data-task-port="in" data-id="${escapeHtml(t.id)}" draggable="false" title="接入：前置任务连接到此处">↥ 接入</div>
+        <div class="task-port task-port-in" data-task-port="in" data-id="${escapeHtml(t.id)}" draggable="false" title="${isEn ? 'In: Upstream tasks connect here' : '接入：前置任务连接到此处'}">${isEn ? '↥ In' : '↥ 接入'}</div>
         <div class="task-card-header">
-          <label class="task-select-wrap" title="选择任务启动">
+          <label class="task-select-wrap" title="${isEn ? 'Select task' : '选择任务启动'}">
             <input type="checkbox" class="task-select" data-id="${escapeHtml(t.id)}" ${this.selectedTaskIds.has(t.id) ? 'checked' : ''}>
           </label>
           <span class="task-id-badge">${escapeHtml(t.id)}</span>
@@ -1190,7 +1234,7 @@ class AgentTaskBoardApp {
         ${!isInvalid ? `
           <div class="task-progress-box">
             <div class="progress-header">
-              <span>${escapeHtml(t.progress || '等待中')}</span>
+              <span>${escapeHtml(t.progress || (isEn ? 'Waiting' : '等待中'))}</span>
               <span>${t.totalStages ? `${t.completedStages}/${t.totalStages}` : `${progressPercent}%`}</span>
             </div>
             <div class="progress-bar-track">
@@ -1199,7 +1243,7 @@ class AgentTaskBoardApp {
           </div>
         ` : `
           <div class="task-blocked-box" style="background-color: rgba(239, 68, 68, 0.1); border-color: rgba(239, 68, 68, 0.2); color: #EF4444;">
-            ${escapeHtml(t.message || '卡片格式错误')}
+            ${escapeHtml(t.message || (isEn ? 'Invalid card format' : '卡片格式错误'))}
           </div>
         `}
 
@@ -1211,37 +1255,38 @@ class AgentTaskBoardApp {
 
         <div class="task-card-footer">
           <div class="task-card-times">
-            <span class="task-created-time" title="开始时间: ${escapeHtml(createdFormatted)}">🕒 开始: ${escapeHtml(createdFormatted)}</span>
-            <span class="task-updated-time" title="更新时间: ${escapeHtml(updatedFormatted)}">🔄 更新: ${escapeHtml(updatedFormatted)}</span>
+            <span class="task-created-time" title="${isEn ? 'Start Time: ' : '开始时间: '}${escapeHtml(createdFormatted)}">${isEn ? '🕒 Start: ' : '🕒 开始: '}${escapeHtml(createdFormatted)}</span>
+            <span class="task-updated-time" title="${isEn ? 'Update Time: ' : '更新时间: '}${escapeHtml(updatedFormatted)}">${isEn ? '🔄 Updated: ' : '🔄 更新: '}${escapeHtml(updatedFormatted)}</span>
           </div>
           <div class="card-actions">
-            <button class="btn btn-sm btn-detail" data-id="${escapeHtml(t.id)}">详情</button>
+            <button class="btn btn-sm btn-detail" data-id="${escapeHtml(t.id)}">${isEn ? 'Details' : '详情'}</button>
             ${!isInvalid ? `
               ${isScheduled ? `
-                <button class="btn btn-sm btn-cancel-schedule" data-id="${escapeHtml(t.id)}" title="取消定时启动">取消定时</button>
-                <button class="btn btn-sm btn-start" data-id="${escapeHtml(t.id)}" title="立即启动">立即启动</button>
+                <button class="btn btn-sm btn-cancel-schedule" data-id="${escapeHtml(t.id)}" title="${isEn ? 'Cancel schedule' : '取消定时启动'}">${isEn ? 'Cancel' : '取消定时'}</button>
+                <button class="btn btn-sm btn-start" data-id="${escapeHtml(t.id)}" title="${isEn ? 'Start immediately' : '立即启动'}">${isEn ? 'Start Now' : '立即启动'}</button>
               ` : t.startRequired ? `
-                <button class="btn btn-sm btn-start" data-id="${escapeHtml(t.id)}">启动</button>
+                <button class="btn btn-sm btn-start" data-id="${escapeHtml(t.id)}">${isEn ? 'Start' : '启动'}</button>
               ` : t.stopped ? `
-                <button class="btn btn-sm btn-resume" data-id="${escapeHtml(t.id)}">恢复</button>
+                <button class="btn btn-sm btn-resume" data-id="${escapeHtml(t.id)}">${isEn ? 'Resume' : '恢复'}</button>
               ` : (t.status === 'Stale' || t.status === 'Blocked') ? `
-                <button class="btn btn-sm btn-start" data-id="${escapeHtml(t.id)}" title="点击重新启动执行此任务">启动</button>
-                <button class="btn btn-sm btn-stop" data-id="${escapeHtml(t.id)}">停止</button>
+                <button class="btn btn-sm btn-start" data-id="${escapeHtml(t.id)}" title="${isEn ? 'Click to restart this task' : '点击重新启动执行此任务'}">${isEn ? 'Start' : '启动'}</button>
+                <button class="btn btn-sm btn-stop" data-id="${escapeHtml(t.id)}">${isEn ? 'Stop' : '停止'}</button>
               ` : `
-                <button class="btn btn-sm btn-stop" data-id="${escapeHtml(t.id)}">停止</button>
+                <button class="btn btn-sm btn-stop" data-id="${escapeHtml(t.id)}">${isEn ? 'Stop' : '停止'}</button>
               `}
-              <button class="btn btn-sm btn-archive" data-id="${escapeHtml(t.id)}" title="${t.archived ? '取消归档' : '归档'}">
-                ${t.archived ? '恢复' : '归档'}
+              <button class="btn btn-sm btn-archive" data-id="${escapeHtml(t.id)}" title="${t.archived ? (isEn ? 'Unarchive' : '取消归档') : (isEn ? 'Archive' : '归档')}">
+                ${t.archived ? (isEn ? 'Restore' : '恢复') : (isEn ? 'Archive' : '归档')}
               </button>
             ` : ''}
           </div>
         </div>
-        <div class="task-port task-port-out" data-task-port="out" data-id="${escapeHtml(t.id)}" draggable="false" title="接出：从此任务连接到后续任务">↧ 接出</div>
+        <div class="task-port task-port-out" data-task-port="out" data-id="${escapeHtml(t.id)}" draggable="false" title="${isEn ? 'Out: Connect to downstream tasks' : '接出：从此任务连接到后续任务'}">${isEn ? '↧ Out' : '↧ 接出'}</div>
       </div>
     `;
   }
 
   renderTaskTableRowHtml(t) {
+    const isEn = getLanguage() === 'en';
     const isScheduled = Boolean(t.scheduledAt && Date.parse(t.scheduledAt) > Date.now());
     const statusClass = isScheduled ? 'status-scheduled' : `status-${t.status.toLowerCase()}`;
     const statusText = this.getTaskStatusLabel(t);
@@ -1249,38 +1294,38 @@ class AgentTaskBoardApp {
     const updatedFormatted = formatDateTime(t.lastChangedAt || t.createdAt);
     const isInvalid = t.status === 'Invalid';
     const executionHint = isScheduled
-      ? `<div class="form-hint" style="color: var(--status-scheduled-fg);">⏰ 预计启动: ${formatDateTime(t.scheduledAt)}</div>`
+      ? `<div class="form-hint" style="color: var(--status-scheduled-fg);">⏰ ${isEn ? 'Est. Start: ' : '预计启动: '}${formatDateTime(t.scheduledAt)}</div>`
       : (t.blockedBy?.length
-        ? `<div class="form-hint">🔗 等待：${escapeHtml(t.blockedBy.join('、'))}</div>`
-        : (t.startRequired ? '<div class="form-hint">⏸️ 未启动</div>' : ''));
+        ? `<div class="form-hint">🔗 ${isEn ? 'Waiting: ' : '等待：'}${escapeHtml(t.blockedBy.join('、'))}</div>`
+        : (t.startRequired ? `<div class="form-hint">⏸️ ${isEn ? 'Not Started' : '未启动'}</div>` : ''));
 
     return `
       <tr data-id="${escapeHtml(t.id)}">
-        <td><label class="task-select-wrap" title="选择任务启动"><input type="checkbox" class="task-select" data-id="${escapeHtml(t.id)}" ${this.selectedTaskIds.has(t.id) ? 'checked' : ''}></label> <span class="task-id-badge">${escapeHtml(t.id)}</span></td>
+        <td><label class="task-select-wrap" title="${isEn ? 'Select task' : '选择任务启动'}"><input type="checkbox" class="task-select" data-id="${escapeHtml(t.id)}" ${this.selectedTaskIds.has(t.id) ? 'checked' : ''}></label> <span class="task-id-badge">${escapeHtml(t.id)}</span></td>
         <td><div style="font-weight: 600;">${escapeHtml(t.title)}</div>${this.renderTaskTagsHtml(t)}</td>
         <td><span class="source-badge">${escapeHtml(t.source || 'other')}</span></td>
         <td><span class="status-badge ${statusClass}">${statusText}</span></td>
         <td>${escapeHtml(t.progress || '-')}${executionHint}</td>
-        <td class="col-time-cell" title="开始时间">${escapeHtml(createdFormatted)}</td>
-        <td class="col-time-cell" title="更新时间">${escapeHtml(updatedFormatted)}</td>
+        <td class="col-time-cell" title="${isEn ? 'Start Time' : '开始时间'}">${escapeHtml(createdFormatted)}</td>
+        <td class="col-time-cell" title="${isEn ? 'Update Time' : '更新时间'}">${escapeHtml(updatedFormatted)}</td>
         <td>
           <div class="card-actions">
-            <button class="btn btn-sm btn-detail" data-id="${escapeHtml(t.id)}">详情</button>
+            <button class="btn btn-sm btn-detail" data-id="${escapeHtml(t.id)}">${isEn ? 'Details' : '详情'}</button>
             ${!isInvalid ? `
               ${isScheduled ? `
-                <button class="btn btn-sm btn-cancel-schedule" data-id="${escapeHtml(t.id)}" title="取消定时启动">取消定时</button>
-                <button class="btn btn-sm btn-start" data-id="${escapeHtml(t.id)}" title="立即启动">立即启动</button>
+                <button class="btn btn-sm btn-cancel-schedule" data-id="${escapeHtml(t.id)}" title="${isEn ? 'Cancel schedule' : '取消定时启动'}">${isEn ? 'Cancel' : '取消定时'}</button>
+                <button class="btn btn-sm btn-start" data-id="${escapeHtml(t.id)}" title="${isEn ? 'Start immediately' : '立即启动'}">${isEn ? 'Start Now' : '立即启动'}</button>
               ` : t.startRequired ? `
-                <button class="btn btn-sm btn-start" data-id="${escapeHtml(t.id)}">启动</button>
+                <button class="btn btn-sm btn-start" data-id="${escapeHtml(t.id)}">${isEn ? 'Start' : '启动'}</button>
               ` : t.stopped ? `
-                <button class="btn btn-sm btn-resume" data-id="${escapeHtml(t.id)}">恢复</button>
+                <button class="btn btn-sm btn-resume" data-id="${escapeHtml(t.id)}">${isEn ? 'Resume' : '恢复'}</button>
               ` : (t.status === 'Stale' || t.status === 'Blocked') ? `
-                <button class="btn btn-sm btn-start" data-id="${escapeHtml(t.id)}" title="点击重新启动执行此任务">启动</button>
-                <button class="btn btn-sm btn-stop" data-id="${escapeHtml(t.id)}">停止</button>
+                <button class="btn btn-sm btn-start" data-id="${escapeHtml(t.id)}" title="${isEn ? 'Click to restart this task' : '点击重新启动执行此任务'}">${isEn ? 'Start' : '启动'}</button>
+                <button class="btn btn-sm btn-stop" data-id="${escapeHtml(t.id)}">${isEn ? 'Stop' : '停止'}</button>
               ` : `
-                <button class="btn btn-sm btn-stop" data-id="${escapeHtml(t.id)}">停止</button>
+                <button class="btn btn-sm btn-stop" data-id="${escapeHtml(t.id)}">${isEn ? 'Stop' : '停止'}</button>
               `}
-              <button class="btn btn-sm btn-archive" data-id="${escapeHtml(t.id)}">${t.archived ? '取消归档' : '归档'}</button>
+              <button class="btn btn-sm btn-archive" data-id="${escapeHtml(t.id)}">${t.archived ? (isEn ? 'Restore' : '恢复') : (isEn ? 'Archive' : '归档')}</button>
             ` : ''}
           </div>
         </td>
@@ -1608,12 +1653,13 @@ class AgentTaskBoardApp {
             const statusText = this.getTaskStatusLabel(t);
             const myParents = parentsMap[t.id] || [];
 
+            const isEn = getLanguage() === 'en';
             const isSelected = this.selectedCanvasTaskIds.has(t.id) || this.selectedTaskIds.has(t.id);
             return `
               <div class="canvas-node-card ${isSelected ? 'is-selected' : ''}" draggable="true" data-id="${escapeHtml(t.id)}" data-layer="${layerIdx}">
                 <div class="canvas-node-header">
                   <div style="display: flex; align-items: center; gap: 6px; overflow: hidden; max-width: 155px;">
-                    <label class="task-select-wrap" title="选择此任务" onclick="event.stopPropagation();">
+                    <label class="task-select-wrap" title="${isEn ? 'Select task' : '选择此任务'}" onclick="event.stopPropagation();">
                       <input type="checkbox" class="task-select canvas-task-select" data-id="${escapeHtml(t.id)}" ${isSelected ? 'checked' : ''}>
                     </label>
                     <span class="canvas-node-id" title="${escapeHtml(t.id)}">${escapeHtml(t.id)}</span>
@@ -1623,11 +1669,11 @@ class AgentTaskBoardApp {
                 <div class="canvas-node-title" title="${escapeHtml(t.title)}">${escapeHtml(t.title)}</div>
                 <div class="canvas-node-actions">
                   <span class="form-hint" style="margin: 0; font-size: 11px;">
-                    ${myParents.length > 0 ? `🔗 上级: ${escapeHtml(myParents.join(','))}` : '根任务'}
+                    ${myParents.length > 0 ? (isEn ? `🔗 Parent: ${escapeHtml(myParents.join(','))}` : `🔗 上级: ${escapeHtml(myParents.join(','))}`) : (isEn ? 'Root' : '根任务')}
                   </span>
                   <div style="display: flex; gap: 4px;">
-                    ${myParents.length > 0 ? `<button type="button" class="btn btn-sm btn-unlink" data-id="${escapeHtml(t.id)}" style="padding: 1px 5px; font-size: 10.5px;" title="解除所有上级">断开</button>` : ''}
-                    <button type="button" class="btn btn-sm btn-node-detail" data-id="${escapeHtml(t.id)}" style="padding: 1px 5px; font-size: 10.5px;">详情</button>
+                    ${myParents.length > 0 ? `<button type="button" class="btn btn-sm btn-unlink" data-id="${escapeHtml(t.id)}" style="padding: 1px 5px; font-size: 10.5px;" title="${isEn ? 'Unlink parents' : '解除所有上级'}">${isEn ? 'Unlink' : '断开'}</button>` : ''}
+                    <button type="button" class="btn btn-sm btn-node-detail" data-id="${escapeHtml(t.id)}" style="padding: 1px 5px; font-size: 10.5px;">${isEn ? 'Details' : '详情'}</button>
                   </div>
                 </div>
               </div>
@@ -2912,24 +2958,24 @@ class AgentTaskBoardApp {
   }
 
   getTaskStatusLabel(task) {
-    if (task.stopped) return '已停止';
+    if (task.stopped) return t('stat.stopped');
     if (task.scheduledAt && Date.parse(task.scheduledAt) > Date.now()) {
-      return '计划启动中';
+      return t('stat.scheduled');
     }
     return task.execution?.label || this.getStatusLabel(task.status, task.stopped);
   }
 
   getStatusLabel(status, isStopped) {
-    if (isStopped) return '已停止';
+    if (isStopped) return t('stat.stopped');
     const map = {
-      Waiting: '等待中',
-      Running: '执行中',
-      Stale: '已停滞',
-      Completed: '已完成',
-      Blocked: '已阻塞',
-      TimedOut: '已超时',
-      Stopped: '已停止',
-      Invalid: '格式无效'
+      Waiting: t('stat.waiting'),
+      Running: t('stat.running'),
+      Stale: t('stat.stale'),
+      Completed: t('stat.completed'),
+      Blocked: t('stat.blocked'),
+      TimedOut: t('stat.timeout'),
+      Stopped: t('stat.stopped'),
+      Invalid: t('stat.invalid')
     };
     return map[status] || status;
   }
@@ -2986,6 +3032,7 @@ class AgentTaskBoardApp {
     const t = this.activeTask.task;
 
     if (tabName === 'overview') {
+      const isEn = getLanguage() === 'en';
       const isScheduled = Boolean(t.scheduledAt && Date.parse(t.scheduledAt) > Date.now());
       const statusText = this.getTaskStatusLabel(t);
       const statusClass = isScheduled ? 'status-scheduled' : `status-${t.status.toLowerCase()}`;
@@ -2993,102 +3040,103 @@ class AgentTaskBoardApp {
         <div class="form-group">
           <div style="display: flex; gap: 8px; align-items: center; margin-bottom: 12px;">
             <span class="status-badge ${statusClass}">${statusText}</span>
-            <span class="source-badge">来源: ${escapeHtml(t.source)}</span>
+            <span class="source-badge">${isEn ? 'Source: ' : '来源: '}${escapeHtml(t.source)}</span>
           </div>
         </div>
 
         ${isScheduled ? `
           <div class="task-scheduled-box" style="margin-bottom: 12px;">
             <div>
-              <strong>⏰ 已设置计划启动</strong><br>
-              <span>预计时间：${escapeHtml(formatDateTime(t.scheduledAt))} (${escapeHtml(t.progress || '计划启动中')})</span>
+              <strong>${isEn ? '⏰ Scheduled to Start' : '⏰ 已设置计划启动'}</strong><br>
+              <span>${isEn ? 'Estimated: ' : '预计时间：'}${escapeHtml(formatDateTime(t.scheduledAt))} (${escapeHtml(t.progress || (isEn ? 'Scheduled' : '计划启动中'))})</span>
             </div>
             <div style="display: flex; gap: 6px;">
-              <button type="button" class="btn btn-sm btn-drawer-cancel-schedule" data-id="${escapeHtml(t.id)}">取消计划</button>
-              <button type="button" class="btn btn-sm btn-drawer-edit-schedule" data-id="${escapeHtml(t.id)}">修改时间</button>
+              <button type="button" class="btn btn-sm btn-drawer-cancel-schedule" data-id="${escapeHtml(t.id)}">${isEn ? 'Cancel Plan' : '取消计划'}</button>
+              <button type="button" class="btn btn-sm btn-drawer-edit-schedule" data-id="${escapeHtml(t.id)}">${isEn ? 'Change Time' : '修改时间'}</button>
             </div>
           </div>
         ` : `
           <div style="margin-bottom: 12px;">
-            <button type="button" class="btn btn-sm btn-drawer-edit-schedule" data-id="${escapeHtml(t.id)}">⏰ 设置定时/延时启动</button>
+            <button type="button" class="btn btn-sm btn-drawer-edit-schedule" data-id="${escapeHtml(t.id)}">${isEn ? '⏰ Schedule / Delay Start' : '⏰ 设置定时/延时启动'}</button>
           </div>
         `}
 
         ${t.execution ? `<div class="task-chain-box">
-          <strong>${escapeHtml(t.execution.label)}</strong> · 第 ${t.execution.attempt || 0} 次尝试<br>
-          <span class="form-hint">运行：${escapeHtml(t.execution.runId)}${t.execution.pid ? ` · PID ${t.execution.pid}` : ''}</span>
+          <strong>${escapeHtml(t.execution.label)}</strong> · ${isEn ? `Attempt ${t.execution.attempt || 0}` : `第 ${t.execution.attempt || 0} 次尝试`}<br>
+          <span class="form-hint">${isEn ? 'Run: ' : '运行：'}${escapeHtml(t.execution.runId)}${t.execution.pid ? ` · PID ${t.execution.pid}` : ''}</span>
           ${t.execution.error ? `<div>${escapeHtml(t.execution.error)}</div>` : ''}
-          ${t.execution.inputFile ? `<div class="form-hint">输入文档：${escapeHtml(t.execution.inputFile)}</div>` : ''}
+          ${t.execution.inputFile ? `<div class="form-hint">${isEn ? 'Input file: ' : '输入文档：'}${escapeHtml(t.execution.inputFile)}</div>` : ''}
         </div>` : ''}
-        ${this.activeTask.runs?.length ? `<details class="parameter-section"><summary>运行历史（${this.activeTask.runs.length}）</summary>
-          ${this.activeTask.runs.map(run => `<div class="form-hint" style="padding:8px 0;">${escapeHtml(run.createdAt)} · ${escapeHtml(run.status)} · 尝试 ${run.attempt}<br><code>${escapeHtml(run.runId)}</code>${run.error ? `<br>${escapeHtml(run.error)}` : ''}</div>`).join('')}
+        ${this.activeTask.runs?.length ? `<details class="parameter-section"><summary>${isEn ? `Run History (${this.activeTask.runs.length})` : `运行历史（${this.activeTask.runs.length}）`}</summary>
+          ${this.activeTask.runs.map(run => `<div class="form-hint" style="padding:8px 0;">${escapeHtml(run.createdAt)} · ${escapeHtml(run.status)} · ${isEn ? `Attempt ${run.attempt}` : `尝试 ${run.attempt}`}<br><code>${escapeHtml(run.runId)}</code>${run.error ? `<br>${escapeHtml(run.error)}` : ''}</div>`).join('')}
         </details>` : ''}
         <div class="form-group">
-          <label class="form-label">任务标题</label>
+          <label class="form-label">${isEn ? 'Task Title' : '任务标题'}</label>
           <div style="font-size: 15px; font-weight: 600;">${escapeHtml(t.title)}</div>
         </div>
 
         <div class="form-group">
-          <label class="form-label">卡片标签</label>
+          <label class="form-label">${isEn ? 'Tags' : '卡片标签'}</label>
           ${this.renderTaskTagsHtml(t)}
         </div>
 
         <div class="form-group">
-          <label class="form-label">进度状态</label>
-          <div>${escapeHtml(t.progress || '等待中')}</div>
-          ${t.totalStages ? `<div class="form-hint">已完成阶段: ${t.completedStages} / ${t.totalStages}</div>` : ''}
-          ${t.startRequired ? '<div class="task-chain-box">⏸️ 任务尚未启动，请点击任务卡片上的“启动”。</div>' : ''}
-          ${t.blockedBy?.length ? `<div class="task-chain-box">🔗 等待前置任务：${escapeHtml(t.blockedBy.join('、'))}</div>` : ''}
+          <label class="form-label">${isEn ? 'Progress Status' : '进度状态'}</label>
+          <div>${escapeHtml(t.progress || (isEn ? 'Waiting' : '等待中'))}</div>
+          ${t.totalStages ? `<div class="form-hint">${isEn ? 'Completed stages: ' : '已完成阶段: '}${t.completedStages} / ${t.totalStages}</div>` : ''}
+          ${t.startRequired ? `<div class="task-chain-box">${isEn ? '⏸️ Task not started yet. Click Start button on card.' : '⏸️ 任务尚未启动，请点击任务卡片上的“启动”。'}</div>` : ''}
+          ${t.blockedBy?.length ? `<div class="task-chain-box">${isEn ? '🔗 Waiting for parents: ' : '🔗 等待前置任务：'}${escapeHtml(t.blockedBy.join('、'))}</div>` : ''}
         </div>
 
         ${t.blockedReason ? `
           <div class="form-group">
-            <label class="form-label" style="color: #DC2626;">阻塞原因</label>
+            <label class="form-label" style="color: #DC2626;">${isEn ? 'Blocked Reason' : '阻塞原因'}</label>
             <div class="task-blocked-box">${escapeHtml(t.blockedReason)}</div>
           </div>
         ` : ''}
 
         <div class="form-group">
-          <label class="form-label">卡片路径</label>
+          <label class="form-label">${isEn ? 'Card Path' : '卡片路径'}</label>
           <code style="word-break: break-all;">${escapeHtml(t.cardPath || '-')}</code>
         </div>
 
         <div class="form-group">
-          <label class="form-label">反馈文档路径</label>
+          <label class="form-label">${isEn ? 'Feedback Doc Path' : '反馈文档路径'}</label>
           <code style="word-break: break-all;">${escapeHtml(t.feedbackDoc || '-')}</code>
         </div>
 
         ${t.taskDoc ? `
           <div class="form-group">
-            <label class="form-label">任务单路径</label>
+            <label class="form-label">${isEn ? 'Task Doc Path' : '任务单路径'}</label>
             <code style="word-break: break-all;">${escapeHtml(t.taskDoc)}</code>
           </div>
         ` : ''}
 
         ${t.conversationId ? `
           <div class="form-group">
-            <label class="form-label">来源对话</label>
+            <label class="form-label">${isEn ? 'Source Conversation' : '来源对话'}</label>
             <div style="display: flex; align-items: center; gap: 8px;">
               <code style="font-size: 11.5px;">${escapeHtml(t.conversationId)}</code>
-              <button type="button" class="btn btn-sm btn-open-task-chat" data-chat-id="${escapeHtml(t.conversationId)}" style="font-size: 11px; padding: 2px 8px;">💬 打开该对话</button>
+              <button type="button" class="btn btn-sm btn-open-task-chat" data-chat-id="${escapeHtml(t.conversationId)}" style="font-size: 11px; padding: 2px 8px;">${isEn ? '💬 Open Chat' : '💬 打开该对话'}</button>
             </div>
           </div>
         ` : ''}
 
         <div class="form-group">
-          <label class="form-label">创建时间</label>
+          <label class="form-label">${isEn ? 'Created At' : '创建时间'}</label>
           <div>${escapeHtml(formatDateTime(t.createdAt))}</div>
         </div>
 
         <div class="form-group">
-          <label class="form-label">最近更新</label>
+          <label class="form-label">${isEn ? 'Last Updated' : '最近更新'}</label>
           <div>${escapeHtml(formatDateTime(t.lastChangedAt || t.createdAt))}</div>
         </div>
       `;
     } else if (tabName === 'feedback') {
+      const isEn = getLanguage() === 'en';
       const content = this.activeTask.feedbackDocContent;
       if (!content) {
-        container.innerHTML = '<div class="empty-state"><div class="empty-title">反馈文档尚未生成或不存在</div><p class="form-hint">当 Agent 开始执行并创建反馈文档后，内容将实时展示在此。</p></div>';
+        container.innerHTML = `<div class="empty-state"><div class="empty-title">${isEn ? 'Feedback doc not yet generated' : '反馈文档尚未生成或不存在'}</div><p class="form-hint">${isEn ? 'Feedback content will be displayed here once Agent starts execution.' : '当 Agent 开始执行并创建反馈文档后，内容将实时展示在此。'}</p></div>`;
       } else {
         container.innerHTML = `<div class="markdown-body">${renderMarkdown(content)}</div>`;
       }
@@ -3225,11 +3273,12 @@ class AgentTaskBoardApp {
     const preview = exec.preview || { commandLineText: '', error: null };
     const agents = this._cachedAgentsList || [];
 
+    const isEn = getLanguage() === 'en';
     const sourceBadge = (src) => {
-      if (src === 'override') return '<span class="status-badge" style="background: rgba(14, 165, 233, 0.15); color: #0284c7; border: 1px solid rgba(14, 165, 233, 0.3); font-size: 11px; padding: 1px 6px;">单次覆盖</span>';
-      if (src === 'card') return '<span class="status-badge" style="background: rgba(16, 185, 129, 0.15); color: #059669; border: 1px solid rgba(16, 185, 129, 0.3); font-size: 11px; padding: 1px 6px;">卡片配置</span>';
-      if (src === 'default') return '<span class="status-badge" style="background: rgba(245, 158, 11, 0.15); color: #d97706; border: 1px solid rgba(245, 158, 11, 0.3); font-size: 11px; padding: 1px 6px;">默认设置</span>';
-      return '<span class="status-badge" style="background: rgba(107, 114, 128, 0.15); color: #6b7280; border: 1px solid rgba(107, 114, 128, 0.3); font-size: 11px; padding: 1px 6px;">未设置</span>';
+      if (src === 'override') return `<span class="status-badge" style="background: rgba(14, 165, 233, 0.15); color: #0284c7; border: 1px solid rgba(14, 165, 233, 0.3); font-size: 11px; padding: 1px 6px;">${isEn ? 'Override' : '单次覆盖'}</span>`;
+      if (src === 'card') return `<span class="status-badge" style="background: rgba(16, 185, 129, 0.15); color: #059669; border: 1px solid rgba(16, 185, 129, 0.3); font-size: 11px; padding: 1px 6px;">${isEn ? 'Card' : '卡片配置'}</span>`;
+      if (src === 'default') return `<span class="status-badge" style="background: rgba(245, 158, 11, 0.15); color: #d97706; border: 1px solid rgba(245, 158, 11, 0.3); font-size: 11px; padding: 1px 6px;">${isEn ? 'Default' : '默认设置'}</span>`;
+      return `<span class="status-badge" style="background: rgba(107, 114, 128, 0.15); color: #6b7280; border: 1px solid rgba(107, 114, 128, 0.3); font-size: 11px; padding: 1px 6px;">${isEn ? 'Unset' : '未设置'}</span>`;
     };
 
     const curAgent = overrides.agent || resolved.agent.value || 'antigravity';

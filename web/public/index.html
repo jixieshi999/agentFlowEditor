@@ -27,13 +27,14 @@
         </div>
       </div>
       <div class="header-actions">
-        <button id="btn-toggle-theme" class="btn btn-sm" title="切换暗黑/亮色模式">🌙 暗黑</button>
-        <button id="btn-refresh" class="btn btn-sm" title="立即刷新">🔄 刷新</button>
-        <button id="btn-history-task" class="btn btn-sm" title="历史卡片检索与新建复制">📋 历史/新建</button>
-        <button id="btn-tag-manage" class="btn btn-sm" title="管理所有标签">🏷️ 标签管理</button>
-        <button id="btn-toggle-chains" class="btn btn-sm" title="配置任务串联" style="display: none;">🔗 串联</button>
-        <button id="btn-open-chat" class="btn btn-sm" title="打开 Agent 对话面板">💬 对话</button>
-        <button id="btn-settings" class="btn btn-sm btn-primary" title="系统设置">⚙️ 设置</button>
+        <button id="btn-toggle-lang" class="btn btn-sm" data-i18n="btn.toggleLang" data-i18n-title="btn.toggleLangTitle" title="切换语言 (English / 中文)">🌐 EN</button>
+        <button id="btn-toggle-theme" class="btn btn-sm" data-i18n-title="btn.toggleThemeTitle" title="切换暗黑/亮色模式">🌙 暗黑</button>
+        <button id="btn-refresh" class="btn btn-sm" data-i18n="btn.refresh" data-i18n-title="btn.refreshTitle" title="立即刷新">🔄 刷新</button>
+        <button id="btn-history-task" class="btn btn-sm" data-i18n="btn.historyTask" data-i18n-title="btn.historyTaskTitle" title="历史卡片检索与新建复制">📋 历史/新建</button>
+        <button id="btn-tag-manage" class="btn btn-sm" data-i18n="btn.tagManage" data-i18n-title="btn.tagManageTitle" title="管理所有标签">🏷️ 标签管理</button>
+        <button id="btn-toggle-chains" class="btn btn-sm" data-i18n="btn.chains" data-i18n-title="btn.chainsTitle" title="配置任务串联" style="display: none;">🔗 串联</button>
+        <button id="btn-open-chat" class="btn btn-sm" data-i18n="btn.openChat" data-i18n-title="btn.openChatTitle" title="打开 Agent 对话面板">💬 对话</button>
+        <button id="btn-settings" class="btn btn-sm btn-primary" data-i18n="btn.settings" data-i18n-title="btn.settingsTitle" title="系统设置">⚙️ 设置</button>
       </div>
     </header>
 
@@ -95,31 +96,31 @@
       <!-- Summary Stats -->
       <section class="stats-bar">
         <div class="stat-card active" data-status="all">
-          <span class="stat-label">全部任务</span>
+          <span class="stat-label" data-i18n="stat.all">全部任务</span>
           <span id="stat-all" class="stat-value">0</span>
         </div>
         <div class="stat-card" data-status="waiting">
-          <span class="stat-label">等待中</span>
+          <span class="stat-label" data-i18n="stat.waiting">等待中</span>
           <span id="stat-waiting" class="stat-value" style="color: var(--status-waiting-fg, #64748b);">0</span>
         </div>
         <div class="stat-card" data-status="running">
-          <span class="stat-label">执行中</span>
+          <span class="stat-label" data-i18n="stat.running">执行中</span>
           <span id="stat-running" class="stat-value" style="color: var(--status-running-fg);">0</span>
         </div>
         <div class="stat-card" data-status="stale">
-          <span class="stat-label">已停滞</span>
+          <span class="stat-label" data-i18n="stat.stale">已停滞</span>
           <span id="stat-stale" class="stat-value" style="color: var(--status-stale-fg);">0</span>
         </div>
         <div class="stat-card" data-status="completed">
-          <span class="stat-label">已完成</span>
+          <span class="stat-label" data-i18n="stat.completed">已完成</span>
           <span id="stat-completed" class="stat-value" style="color: var(--status-completed-fg);">0</span>
         </div>
         <div class="stat-card" data-status="blocked">
-          <span class="stat-label">已阻塞</span>
+          <span class="stat-label" data-i18n="stat.blocked">已阻塞</span>
           <span id="stat-blocked" class="stat-value" style="color: var(--status-blocked-fg);">0</span>
         </div>
         <div class="stat-card" data-status="stopped">
-          <span class="stat-label">已停止</span>
+          <span class="stat-label" data-i18n="stat.stopped">已停止</span>
           <span id="stat-stopped" class="stat-value" style="color: var(--status-stopped-fg);">0</span>
         </div>
       </section>
@@ -129,37 +130,37 @@
         <div class="toolbar-left">
           <div class="search-input-wrap">
             <span class="search-icon">🔍</span>
-            <input type="text" id="filter-search" class="search-input" placeholder="搜索任务标题或 ID...">
+            <input type="text" id="filter-search" class="search-input" data-i18n-placeholder="search.placeholder" placeholder="搜索任务标题或 ID...">
           </div>
 
           <div class="date-range-filter" role="group" aria-label="创建日期范围">
-            <span class="date-range-label">创建日期</span>
+            <span class="date-range-label" data-i18n="date.created">创建日期</span>
             <input type="date" id="filter-date-start" class="select-ctrl date-range-input" aria-label="开始日期">
-            <span class="date-range-separator">至</span>
+            <span class="date-range-separator" data-i18n="date.to">至</span>
             <input type="date" id="filter-date-end" class="select-ctrl date-range-input" aria-label="结束日期">
-            <button type="button" id="btn-date-today" class="btn btn-sm" title="只显示今天创建的任务">今天</button>
-            <button type="button" id="btn-date-all" class="btn btn-sm" title="显示全部日期的任务">全部</button>
+            <button type="button" id="btn-date-today" class="btn btn-sm" data-i18n="date.today" data-i18n-title="date.todayTitle" title="只显示今天创建的任务">今天</button>
+            <button type="button" id="btn-date-all" class="btn btn-sm" data-i18n="date.all" data-i18n-title="date.allTitle" title="显示全部日期的任务">全部</button>
           </div>
 
           <!-- 状态多选筛选 -->
           <div class="status-filter-wrap">
-            <button type="button" id="btn-status-filter-toggle" class="select-ctrl status-filter-btn" title="按状态筛选（支持多选）">
-              📊 <span id="status-filter-label">全部状态</span> <span id="status-filter-count-badge" class="tag-count-pill" style="display: none;">0</span> ▾
+            <button type="button" id="btn-status-filter-toggle" class="select-ctrl status-filter-btn" data-i18n-title="filter.statusBtn" title="按状态筛选（支持多选）">
+              📊 <span id="status-filter-label" data-i18n="filter.allStatus">全部状态</span> <span id="status-filter-count-badge" class="tag-count-pill" style="display: none;">0</span> ▾
             </button>
             <div id="status-filter-dropdown" class="tag-filter-dropdown status-filter-dropdown" style="display: none; min-width: 220px;">
               <div style="display: flex; justify-content: space-between; align-items: center; padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--border-color);">
-                <span style="font-size: 11.5px; font-weight: 600; color: var(--text-secondary);">选择显示状态（可多选）</span>
+                <span data-i18n="filter.selectStatus" style="font-size: 11.5px; font-weight: 600; color: var(--text-secondary);">选择显示状态（可多选）</span>
                 <div style="display: flex; gap: 8px;">
-                  <button type="button" id="btn-select-all-status" class="link-btn" style="font-size: 11.5px;">全选</button>
-                  <button type="button" id="btn-clear-status-filter" class="link-btn" style="font-size: 11.5px;">清空</button>
+                  <button type="button" id="btn-select-all-status" class="link-btn" data-i18n="filter.selectAll" style="font-size: 11.5px;">全选</button>
+                  <button type="button" id="btn-clear-status-filter" class="link-btn" data-i18n="filter.clear" style="font-size: 11.5px;">清空</button>
                 </div>
               </div>
               <div id="status-filter-list" class="tag-filter-items-list" style="max-height: 220px;">
                 <!-- 动态渲染状态复选框项 -->
               </div>
               <div class="tag-filter-actions" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center;">
-                <span id="status-filter-summary" style="font-size: 11px; color: var(--text-muted);">显示全部状态</span>
-                <button type="button" id="btn-close-status-filter" class="btn btn-sm" style="font-size: 11.5px; padding: 2px 8px;">完成</button>
+                <span id="status-filter-summary" data-i18n="filter.showAllStatus" style="font-size: 11px; color: var(--text-muted);">显示全部状态</span>
+                <button type="button" id="btn-close-status-filter" class="btn btn-sm" data-i18n="filter.done" style="font-size: 11.5px; padding: 2px 8px;">完成</button>
               </div>
             </div>
           </div>
@@ -180,41 +181,41 @@
 
           <!-- 标签多选与逻辑筛选 -->
           <div class="tag-filter-wrap">
-            <button type="button" id="btn-tag-filter-toggle" class="select-ctrl tag-filter-btn" title="按标签筛选">
+            <button type="button" id="btn-tag-filter-toggle" class="select-ctrl tag-filter-btn" data-i18n-title="filter.tagBtn" title="按标签筛选">
               🏷️ 标签筛选 <span id="tag-filter-count-badge" class="tag-count-pill" style="display: none;">0</span> ▾
             </button>
             <div id="tag-filter-dropdown" class="tag-filter-dropdown" style="display: none;">
               <div class="tag-filter-logic-row">
-                <span style="font-size: 11.5px; color: var(--text-secondary);">匹配模式：</span>
+                <span data-i18n="filter.matchMode" style="font-size: 11.5px; color: var(--text-secondary);">匹配模式：</span>
                 <label style="font-size: 11.5px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;">
-                  <input type="radio" name="tag-filter-mode" value="and" checked> 同时满足 (AND)
+                  <input type="radio" name="tag-filter-mode" value="and" checked> <span data-i18n="filter.matchAnd">同时满足 (AND)</span>
                 </label>
                 <label style="font-size: 11.5px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;">
-                  <input type="radio" name="tag-filter-mode" value="or"> 任一满足 (OR)
+                  <input type="radio" name="tag-filter-mode" value="or"> <span data-i18n="filter.matchOr">任一满足 (OR)</span>
                 </label>
               </div>
               <div id="tag-filter-list" class="tag-filter-items-list">
-                <div style="font-size: 12px; color: var(--text-muted); padding: 8px;">暂无标签</div>
+                <div data-i18n="filter.noTags" style="font-size: 12px; color: var(--text-muted); padding: 8px;">暂无标签</div>
               </div>
               <div class="tag-filter-actions">
-                <button type="button" id="btn-clear-tags-filter" class="link-btn" style="font-size: 11.5px;">清空选择</button>
-                <button type="button" id="btn-close-tags-filter" class="btn btn-sm" style="font-size: 11.5px; padding: 2px 8px;">完成</button>
+                <button type="button" id="btn-clear-tags-filter" class="link-btn" data-i18n="filter.clearSelection" style="font-size: 11.5px;">清空选择</button>
+                <button type="button" id="btn-close-tags-filter" class="btn btn-sm" data-i18n="filter.done" style="font-size: 11.5px; padding: 2px 8px;">完成</button>
               </div>
             </div>
           </div>
 
           <label class="checkbox-label">
-            <input type="checkbox" id="filter-archived"> 显示已归档
+            <input type="checkbox" id="filter-archived"> <span data-i18n="filter.showArchived">显示已归档</span>
           </label>
         </div>
 
         <div class="toolbar-right">
-          <button id="btn-start-selected" class="btn btn-sm" disabled>▶ 启动选中 <span id="selected-count">0</span></button>
-          <button id="btn-schedule-selected" class="btn btn-sm" disabled title="对选中的任务设置定时或延时启动">⏰ 定时/延时启动</button>
+          <button id="btn-start-selected" class="btn btn-sm" disabled><span data-i18n="toolbar.startSelected">▶ 启动选中</span> <span id="selected-count">0</span></button>
+          <button id="btn-schedule-selected" class="btn btn-sm" disabled data-i18n="toolbar.scheduleSelected" data-i18n-title="toolbar.scheduleSelectedTitle" title="对选中的任务设置定时或延时启动">⏰ 定时/延时启动</button>
           <div class="view-switch">
-            <button class="view-btn active" data-view="grid" title="看板卡片视图">▦ 卡片</button>
-            <button class="view-btn" data-view="table" title="列表表格视图">☰ 列表</button>
-            <button class="view-btn" data-view="canvas" title="编排画布视图">🗺️ 编排</button>
+            <button class="view-btn active" data-view="grid" data-i18n="view.grid" data-i18n-title="view.gridTitle" title="看板卡片视图">▦ 卡片</button>
+            <button class="view-btn" data-view="table" data-i18n="view.table" data-i18n-title="view.tableTitle" title="列表表格视图">☰ 列表</button>
+            <button class="view-btn" data-view="canvas" data-i18n="view.canvas" data-i18n-title="view.canvasTitle" title="编排画布视图">🗺️ 编排</button>
           </div>
         </div>
       </section>
@@ -258,14 +259,14 @@
         <table class="tasks-table">
           <thead>
             <tr>
-              <th class="col-id">ID</th>
-              <th class="col-title">标题</th>
-              <th class="col-source">来源</th>
-              <th class="col-status">状态</th>
-              <th class="col-progress">当前进度</th>
-              <th class="col-created">开始时间</th>
-              <th class="col-updated">更新时间</th>
-              <th class="col-actions">操作</th>
+              <th class="col-id" data-i18n="table.id">ID</th>
+              <th class="col-title" data-i18n="table.title">标题</th>
+              <th class="col-source" data-i18n="table.source">来源</th>
+              <th class="col-status" data-i18n="table.status">状态</th>
+              <th class="col-progress" data-i18n="table.progress">当前进度</th>
+              <th class="col-created" data-i18n="table.created">开始时间</th>
+              <th class="col-updated" data-i18n="table.updated">更新时间</th>
+              <th class="col-actions" data-i18n="table.actions">操作</th>
             </tr>
           </thead>
           <tbody id="tasks-table-body"></tbody>
@@ -276,23 +277,23 @@
       <section id="tasks-canvas-container" class="canvas-container" style="display: none;">
         <div class="canvas-toolbar">
           <div class="canvas-toolbar-group">
-            <span class="canvas-toolbar-title" style="font-weight: 600; font-size: 13.5px;">🗺️ 任务编排画布</span>
-            <span class="form-hint" style="margin: 0; font-size: 11.5px;">将 A 拖到 B 上，A 成为 B 的下级；按住 Alt/Shift 拖动调整顺序</span>
+            <span class="canvas-toolbar-title" data-i18n="canvas.title" style="font-weight: 600; font-size: 13.5px;">🗺️ 任务编排画布</span>
+            <span class="form-hint" data-i18n="canvas.hint" style="margin: 0; font-size: 11.5px;">将 A 拖到 B 上，A 成为 B 的下级；按住 Alt/Shift 拖动调整顺序</span>
           </div>
           <div class="canvas-toolbar-group canvas-selection-controls" style="display: flex; align-items: center; gap: 8px;">
             <span id="canvas-selection-count" class="canvas-selection-badge" style="display: none; font-size: 12px; font-weight: 600; background: var(--bg-hover); padding: 3px 8px; border-radius: 12px; border: 1px solid var(--border-color);">已选 0 项</span>
-            <button type="button" id="btn-canvas-select-all" class="btn btn-sm" title="选中当前画布上所有卡片">全选</button>
-            <button type="button" id="btn-canvas-deselect-all" class="btn btn-sm" title="取消所有选择">取消选择</button>
-            <button type="button" id="btn-canvas-schedule" class="btn btn-sm" style="display: none;" title="对选中的卡片设置定时或延时启动">⏰ 定时/延时启动</button>
-            <button type="button" id="btn-canvas-save-template" class="btn btn-sm btn-primary" style="display: none;" title="将选中的卡片保存为可复用的任务链模板">💾 保存为模板</button>
-            <button type="button" id="btn-canvas-open-templates" class="btn btn-sm" title="查看与管理任务链模板库">📋 模板库</button>
+            <button type="button" id="btn-canvas-select-all" class="btn btn-sm" data-i18n="canvas.selectAll" data-i18n-title="canvas.selectAllTitle" title="选中当前画布上所有卡片">全选</button>
+            <button type="button" id="btn-canvas-deselect-all" class="btn btn-sm" data-i18n="canvas.deselectAll" data-i18n-title="canvas.deselectAllTitle" title="取消所有选择">取消选择</button>
+            <button type="button" id="btn-canvas-schedule" class="btn btn-sm" style="display: none;" data-i18n="canvas.schedule" data-i18n-title="toolbar.scheduleSelectedTitle" title="对选中的卡片设置定时或延时启动">⏰ 定时/延时启动</button>
+            <button type="button" id="btn-canvas-save-template" class="btn btn-sm btn-primary" style="display: none;" data-i18n="canvas.saveTemplate" data-i18n-title="canvas.saveTemplateTitle" title="将选中的卡片保存为可复用的任务链模板">💾 保存为模板</button>
+            <button type="button" id="btn-canvas-open-templates" class="btn btn-sm" data-i18n="canvas.templates" data-i18n-title="canvas.templatesTitle" title="查看与管理任务链模板库">📋 模板库</button>
           </div>
           <div class="canvas-toolbar-group canvas-zoom-controls" style="display: flex; align-items: center; gap: 6px;">
-            <button type="button" id="btn-canvas-zoom-out" class="btn btn-sm btn-icon" title="缩小 (Ctrl + 滚轮向下)">−</button>
+            <button type="button" id="btn-canvas-zoom-out" class="btn btn-sm btn-icon" data-i18n-title="canvas.zoomOut" title="缩小 (Ctrl + 滚轮向下)">−</button>
             <span id="canvas-zoom-text" class="canvas-zoom-label" style="font-size: 12px; font-weight: 600; min-width: 42px; text-align: center;">100%</span>
-            <button type="button" id="btn-canvas-zoom-in" class="btn btn-sm btn-icon" title="放大 (Ctrl + 滚轮向上)">+</button>
-            <button type="button" id="btn-canvas-zoom-reset" class="btn btn-sm" title="重置缩放">100%</button>
-            <button type="button" id="btn-canvas-fit" class="btn btn-sm" title="适应屏幕">适应屏幕</button>
+            <button type="button" id="btn-canvas-zoom-in" class="btn btn-sm btn-icon" data-i18n-title="canvas.zoomIn" title="放大 (Ctrl + 滚轮向上)">+</button>
+            <button type="button" id="btn-canvas-zoom-reset" class="btn btn-sm" data-i18n="canvas.zoomReset" data-i18n-title="canvas.zoomReset" title="重置缩放">100%</button>
+            <button type="button" id="btn-canvas-fit" class="btn btn-sm" data-i18n="canvas.fit" data-i18n-title="canvas.fit" title="适应屏幕">适应屏幕</button>
           </div>
         </div>
 
@@ -315,8 +316,8 @@
 
       <!-- Empty State -->
       <div id="empty-state" class="empty-state" style="display: none;">
-        <div class="empty-title">当前暂无匹配的任务</div>
-        <p class="form-hint">工作目录下没有符合筛选条件的任务卡片。可通过右上方设置修改工作目录或创建新卡片。</p>
+        <div class="empty-title" data-i18n="empty.title">当前暂无匹配的任务</div>
+        <p class="form-hint" data-i18n="empty.hint">工作目录下没有符合筛选条件的任务卡片。可通过右上方设置修改工作目录或创建新卡片。</p>
       </div>
     </main>
   </div> <!-- End app-body -->
@@ -334,13 +335,13 @@
     </div>
 
     <nav class="drawer-nav">
-      <button class="drawer-tab active" data-tab="overview">任务概览</button>
-      <button class="drawer-tab" data-tab="exec">执行设置</button>
-      <button class="drawer-tab" data-tab="feedback">回馈文档</button>
-      <button class="drawer-tab" data-tab="taskdoc">任务单</button>
-      <button class="drawer-tab" data-tab="command">执行命令</button>
-      <button class="drawer-tab" data-tab="parameters">参数</button>
-      <button class="drawer-tab" data-tab="raw">卡片 JSON</button>
+      <button class="drawer-tab active" data-tab="overview" data-i18n="drawer.tabOverview">任务概览</button>
+      <button class="drawer-tab" data-tab="exec" data-i18n="drawer.tabExec">执行设置</button>
+      <button class="drawer-tab" data-tab="feedback" data-i18n="drawer.tabFeedback">回馈文档</button>
+      <button class="drawer-tab" data-tab="taskdoc" data-i18n="drawer.tabTaskdoc">任务单</button>
+      <button class="drawer-tab" data-tab="command" data-i18n="drawer.tabCommand">执行命令</button>
+      <button class="drawer-tab" data-tab="parameters" data-i18n="drawer.tabParameters">参数</button>
+      <button class="drawer-tab" data-tab="raw" data-i18n="drawer.tabRaw">卡片 JSON</button>
     </nav>
 
     <div id="drawer-body" class="drawer-body"></div>

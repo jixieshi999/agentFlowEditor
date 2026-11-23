@@ -1,5 +1,7 @@
 # AgentFlowEditor (AFE)
 
+[简体中文](README.md) | [English](README_EN.md)
+
 > **AI Agent 可视化工作流编排与实时监控看板**  
 > 基于 Node.js 原生 ES Modules 与 Server-Sent Events (SSE) 架构，实时连接多 Agent（Codex、Antigravity、Gemini、Claude 等），提供 DAG 画布编排、任务流依赖自动触发、状态监控与对话驱动执行。
 

@@ -14,24 +14,25 @@ export function formatLocalDate(dateInput) {
  * @param {string|Date} dateInput
  * @returns {string}
  */
-export function formatRelativeTime(dateInput) {
+export function formatRelativeTime(dateInput, lang) {
   if (!dateInput) return '-';
   const date = new Date(dateInput);
   if (Number.isNaN(date.getTime())) return '-';
 
+  const isEn = (lang === 'en' || (typeof window !== 'undefined' && (localStorage.getItem('afe_lang') || localStorage.getItem('atb_lang')) === 'en'));
   const now = new Date();
   const diffSec = Math.floor((now.getTime() - date.getTime()) / 1000);
 
-  if (diffSec < 10) return '刚刚';
-  if (diffSec < 60) return `${diffSec} 秒前`;
+  if (diffSec < 10) return isEn ? 'just now' : '刚刚';
+  if (diffSec < 60) return isEn ? `${diffSec}s ago` : `${diffSec} 秒前`;
   const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin} 分钟前`;
+  if (diffMin < 60) return isEn ? `${diffMin}m ago` : `${diffMin} 分钟前`;
   const diffHour = Math.floor(diffMin / 60);
-  if (diffHour < 24) return `${diffHour} 小时前`;
+  if (diffHour < 24) return isEn ? `${diffHour}h ago` : `${diffHour} 小时前`;
   const diffDay = Math.floor(diffHour / 24);
-  if (diffDay < 30) return `${diffDay} 天前`;
+  if (diffDay < 30) return isEn ? `${diffDay}d ago` : `${diffDay} 天前`;
 
-  return date.toLocaleDateString('zh-CN', {
+  return date.toLocaleDateString(isEn ? 'en-US' : 'zh-CN', {
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
