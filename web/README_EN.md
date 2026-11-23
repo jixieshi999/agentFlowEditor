@@ -46,8 +46,13 @@ node server.js --port 8080 --workdir /path/to/doc-agent
    - Mobile touch interactions including swipe and pull-to-refresh gestures.
 5. **Theme Switching**:
    - Dark mode & light mode with persistent preference.
-6. **Agent Protocol & CLI Integration**:
+6. **Agent Protocol & Task Card Generation**:
    - Automatic detection of local agent CLI installations and winget installation integration.
+   - One-click copy for unified Agent collaboration protocol prompts (supports real-time English/Chinese preview).
+   - **Two Task Card Creation Methods**:
+     1. **External Agent Collaboration**: Copy the dispatch prompt from Advanced Settings, paste into your external Agent (Claude / Cursor / Codex / Antigravity, etc.), and instruct it with natural language to generate cards and requirements;
+     2. **Built-in Chat Drawer**: Configure Agent CLI, open the top "💬 Chat" drawer, enable "Simultaneously generate task card", and converse to generate cards.
+   - Machine-readable `.agent-protocol.json` export.
 7. **Instant Mobile Push (Bark)**:
    - Configurable Bark notification endpoints for automated alerts upon status transitions (Completed / Blocked / Stale).
 

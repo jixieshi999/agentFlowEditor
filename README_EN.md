@@ -106,6 +106,25 @@ To secure command execution (e.g. launching Agent CLIs, running winget installs,
 
 ## Directory Structure & Card Protocol Specification
 
+### How to Generate Agent Task Cards (Two Usage Methods)
+
+In AgentFlowEditor, there are two standard ways to generate and schedule task cards:
+
+#### Method 1: Generate via External Agent Collaboration (Recommended for Daily Development)
+Ideal when you code and plan within external autonomous agents (such as Claude, Cursor, Codex CLI, Antigravity, ChatGPT, etc.):
+1. **Copy Collaboration Protocol**: Open AgentFlowEditor, click top-right **⚙️ Settings -> Advanced (Agent Protocol)**, and click **"📋 Copy Agent Dispatch Prompt"**;
+2. **Paste into External Agent Session**: Paste this prompt into your external Agent conversation or system instructions;
+3. **Instruct with Natural Language**: Simply tell the agent in natural language:
+   > "Use codex / agy / antigravity / claude to generate an agent task for implementing user login module"
+4. **Ready on the Board**: The external Agent will strictly follow the protocol to generate `<id>.json` task card, `<id>.command.txt` preset command, and task requirement documents inside the workspace `tasks/` directory. Open or refresh AgentFlowEditor, and the new card will instantly appear on the board, ready for manual launch or automated DAG pipeline triggering!
+
+#### Method 2: Generate via Built-in Chat Drawer (Out of the Box)
+Ideal for one-stop chat planning and instant task creation directly inside the board:
+1. **Configure Agent CLI**: Go to top-right **⚙️ Settings -> Agent CLI** to verify that your desired Agent (such as antigravity, codex, etc.) is detected or manually configured;
+2. **Open Chat Drawer**: Click the **"💬 Chat"** button on the top toolbar to open the conversation drawer;
+3. **Enable Card Generation**: Check **"Simultaneously generate task card (write to tasks/)"** at the bottom of the chat panel;
+4. **Converse & Create**: Type your requirement in natural language (e.g., "Design an authentication service supporting OAuth2 and WeChat login"). As the Agent responds, it automatically solidifies the discussion into standard Schema 1 task cards and documentation inside `tasks/`, rendering on your board in real-time.
+
 ### Read/Write Boundary Contract
 **The board maintains a read-only monitoring policy over external task cards (`<id>.json`) and feedback documents (`feedbackDoc`). External task data is never modified or deleted.**  
 The board only records application-owned state (such as `.state/` inside the workspace or the configured data directory) when authenticated users trigger explicit actions.

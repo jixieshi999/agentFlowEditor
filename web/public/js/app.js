@@ -100,6 +100,7 @@ class AgentTaskBoardApp {
         this.renderAgentsTable(this._cachedAgentsList);
       }
       this.updateProxyPreview();
+      this.updatePromptPreview();
       showToast(lang === 'en' ? 'Switched to English' : '已切换至中文');
     });
 
@@ -2540,10 +2541,12 @@ class AgentTaskBoardApp {
         { id: 'codex', name: 'Codex CLI', status: 'installed', installed: true }
       ];
 
+      const isEn = _getLanguage() === 'en';
       let html = '';
       for (const a of displayAgents) {
         const inst = isInstalled(a);
-        html += `<option value="${escapeHtml(a.id)}">${escapeHtml(a.name || a.id)} (${inst ? '已安装' : '未检测到'})</option>`;
+        const statusLabel = inst ? (isEn ? 'Installed' : '已安装') : (isEn ? 'Not detected' : '未检测到');
+        html += `<option value="${escapeHtml(a.id)}">${escapeHtml(a.name || a.id)} (${statusLabel})</option>`;
       }
       agentSelect.innerHTML = html;
 
@@ -2571,7 +2574,8 @@ class AgentTaskBoardApp {
       for (const option of select.options) option.disabled = Boolean(option.value) && mappings[field][option.value]?.mapped !== true;
       if (select.selectedOptions[0]?.disabled) select.value = '';
     }
-    modelSelect.innerHTML = '<option value="">默认模型</option>';
+    const isEn = _getLanguage() === 'en';
+    modelSelect.innerHTML = `<option value="">${isEn ? 'Default Model' : '默认模型'}</option>`;
 
     if (!agentId) return;
 
@@ -2588,8 +2592,9 @@ class AgentTaskBoardApp {
   }
 
   resetNewChat() {
+    const isEn = _getLanguage() === 'en';
     if (this._chatSending) {
-      showToast('请等待当前回复结束，或先停止当前对话');
+      showToast(isEn ? 'Please wait for current reply to finish or stop chat first' : '请等待当前回复结束，或先停止当前对话');
       return;
     }
     this.activeChatId = null;
@@ -2601,9 +2606,9 @@ class AgentTaskBoardApp {
     const statusInd = document.getElementById('chat-status-indicator');
     const stopBtn = document.getElementById('btn-chat-stop');
 
-    if (titleEl) titleEl.textContent = '新对话';
-    if (metaEl) metaEl.textContent = '未绑定会话';
-    if (statusInd) statusInd.textContent = '就绪';
+    if (titleEl) titleEl.textContent = _t('chat.newChatTitle');
+    if (metaEl) metaEl.textContent = _t('chat.unboundSession');
+    if (statusInd) statusInd.textContent = _t('chat.statusReady');
     if (stopBtn) stopBtn.style.display = 'none';
     this.renderChatHistory();
 
@@ -2611,8 +2616,8 @@ class AgentTaskBoardApp {
       msgContainer.innerHTML = `
         <div id="chat-welcome-box" style="text-align: center; padding: 40px 16px; color: var(--text-muted);">
           <div style="font-size: 32px; margin-bottom: 8px;">🤖</div>
-          <div style="font-weight: 600; font-size: 14px;">已就绪，请输入消息开始对话</div>
-          <div style="font-size: 12px; margin-top: 4px;">可勾选底部“同时生成任务卡片”，将对话直接固化为任务单。</div>
+          <div style="font-weight: 600; font-size: 14px;">${_t('chat.welcomeTitle')}</div>
+          <div style="font-size: 12px; margin-top: 4px;">${_t('chat.welcomeHint')}</div>
         </div>
       `;
     }
@@ -2620,14 +2625,15 @@ class AgentTaskBoardApp {
 
   async loadChatSession(chatId) {
     if (!chatId) return;
+    const isEn = _getLanguage() === 'en';
     if (this._chatSending) {
-      showToast('请等待当前回复结束，或先停止当前对话');
+      showToast(isEn ? 'Please wait for current reply to finish or stop chat first' : '请等待当前回复结束，或先停止当前对话');
       return;
     }
     try {
       const res = await fetch(`/api/chats/${encodeURIComponent(chatId)}`);
       if (!res.ok) {
-        showToast('读取对话历史失败');
+        showToast(isEn ? 'Failed to read chat history' : '读取对话历史失败');
         return;
       }
       const data = await res.json();
@@ -2640,9 +2646,9 @@ class AgentTaskBoardApp {
       const effortSelect = document.getElementById('chat-param-effort');
       const permSelect = document.getElementById('chat-param-permission');
 
-      if (titleEl) titleEl.textContent = data.meta.title || '对话';
+      if (titleEl) titleEl.textContent = data.meta.title || (isEn ? 'Chat' : '对话');
       if (metaEl) {
-        metaEl.textContent = `ID: ${data.meta.id} | 更新于 ${formatDateTime(data.meta.updatedAt)}`;
+        metaEl.textContent = isEn ? `ID: ${data.meta.id} | Updated ${formatDateTime(data.meta.updatedAt)}` : `ID: ${data.meta.id} | 更新于 ${formatDateTime(data.meta.updatedAt)}`;
       }
 
       if (agentSelect && data.meta.agent) agentSelect.value = data.meta.agent;
@@ -2655,7 +2661,7 @@ class AgentTaskBoardApp {
       this.renderChatHistory();
       this.renderChatMessages(data.messages || []);
     } catch {
-      showToast('加载会话失败');
+      showToast(isEn ? 'Failed to load session' : '加载会话失败');
     }
   }
 
@@ -2668,10 +2674,11 @@ class AgentTaskBoardApp {
       return;
     }
 
+    const isEn = _getLanguage() === 'en';
     let html = '';
     for (const msg of messages) {
       const isUser = msg.role === 'user';
-      const roleName = isUser ? '用户' : 'Agent 助手';
+      const roleName = isUser ? _t('chat.userLabel') : (isEn ? 'Agent Assistant' : 'Agent 助手');
       const timeStr = formatRelativeTime(msg.time);
 
       let contentHtml = '';
@@ -2689,7 +2696,7 @@ class AgentTaskBoardApp {
           <div class="chat-bubble-meta">
             <span>${roleName}</span>
             <span>${timeStr}</span>
-            ${msg.contextMode === 'history' ? '<span title="由于本 Agent 未提供原生会话延续，通过前文拼接保持记忆" style="color: #f59e0b;">(历史拼接上下文)</span>' : ''}
+            ${msg.contextMode === 'history' ? `<span title="${isEn ? 'Context stitched from history since this agent lacks native session continuity' : '由于本 Agent 未提供原生会话延续，通过前文拼接保持记忆'}" style="color: #f59e0b;">(${isEn ? 'History Stitched Context' : '历史拼接上下文'})</span>` : ''}
           </div>
         </div>
       `;
@@ -2701,6 +2708,8 @@ class AgentTaskBoardApp {
 
   async sendChatMessage(pending = null) {
     if (this._chatSending) return;
+    const isEn = (typeof _getLanguage === 'function' && _getLanguage() === 'en') || (typeof getLanguage === 'function' && getLanguage() === 'en');
+    const tr = (k, fallback) => (typeof _t === 'function' ? _t(k) : fallback);
     const inputContent = document.getElementById('input-chat-content');
     const request = pending || {
       content: inputContent?.value?.trim(),
@@ -2722,7 +2731,7 @@ class AgentTaskBoardApp {
     const notice = (text, isError = false) => {
       const bubble = document.createElement('div');
       bubble.className = 'chat-message-item assistant';
-      bubble.innerHTML = `<div class="chat-bubble"${isError ? ' style="color: #dc3545;"' : ''}>${escapeHtml(text)}</div><div class="chat-bubble-meta"><span>系统提示</span></div>`;
+      bubble.innerHTML = `<div class="chat-bubble"${isError ? ' style="color: #dc3545;"' : ''}>${escapeHtml(text)}</div><div class="chat-bubble-meta"><span>${isEn ? 'System Notice' : '系统提示'}</span></div>`;
       container?.appendChild(bubble);
       if (container) container.scrollTop = container.scrollHeight;
     };
@@ -2738,7 +2747,7 @@ class AgentTaskBoardApp {
     };
     try {
       if (!request.chatId) {
-        if (statusInd) statusInd.textContent = '正在创建会话...';
+        if (statusInd) statusInd.textContent = isEn ? 'Creating session...' : '正在创建会话...';
         const createRes = await fetch('/api/chats', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2750,7 +2759,7 @@ class AgentTaskBoardApp {
         });
         if (createRes.status === 401 || createRes.status === 403) { retryAfterLogin(); return; }
         const createData = await createRes.json();
-        if (!createRes.ok) throw new Error(createData.error || '创建会话失败');
+        if (!createRes.ok) throw new Error(createData.error || (isEn ? 'Failed to create session' : '创建会话失败'));
         request.chatId = createData.chat.id;
         this.activeChatId = createData.chat.id;
         this.activeChatMeta = createData.chat;
@@ -2760,26 +2769,26 @@ class AgentTaskBoardApp {
       if (!request.userShown) {
         const userBubble = document.createElement('div');
         userBubble.className = 'chat-message-item user';
-        userBubble.innerHTML = `<div class="chat-bubble">${escapeHtml(request.content)}</div><div class="chat-bubble-meta"><span>用户</span><span>刚刚</span></div>`;
+        userBubble.innerHTML = `<div class="chat-bubble">${escapeHtml(request.content)}</div><div class="chat-bubble-meta"><span>${tr('chat.userLabel', isEn ? 'User' : '用户')}</span><span>${tr('time.justNow', isEn ? 'just now' : '刚刚')}</span></div>`;
         document.getElementById('chat-welcome-box')?.remove();
         container?.appendChild(userBubble);
         request.userShown = true;
       }
       if (request.generateCard && !request.card) {
-        if (statusInd) statusInd.textContent = '正在保存任务卡片...';
+        if (statusInd) statusInd.textContent = tr('chat.savingCard', isEn ? 'Saving task card...' : '正在保存任务卡片...');
         const cardRes = await fetch(`/api/chats/${encodeURIComponent(request.chatId)}/cards`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
           body: JSON.stringify({ content: request.content, agent: request.agent, model: request.model, effort: request.effort, permission: request.permission })
         });
         if (cardRes.status === 401 || cardRes.status === 403) { retryAfterLogin(); return; }
         const saved = await cardRes.json();
-        if (!cardRes.ok) throw new Error(saved.error || '生成任务卡片失败');
+        if (!cardRes.ok) throw new Error(saved.error || (isEn ? 'Failed to generate task card' : '生成任务卡片失败'));
         request.card = saved.card;
         if (saved.snapshot) this.handleSnapshot(saved.snapshot);
-        notice(`已生成待启动任务卡片 ${saved.card.cardId}，现在等待 ${request.agent} 回复。`);
-        showToast(`已生成任务卡片 ${saved.card.cardId}`);
+        notice(isEn ? `Generated task card ${saved.card.cardId}, waiting for ${request.agent} reply.` : `已生成待启动任务卡片 ${saved.card.cardId}，现在等待 ${request.agent} 回复。`);
+        showToast(isEn ? `Generated task card ${saved.card.cardId}` : `已生成任务卡片 ${saved.card.cardId}`);
       }
-      if (statusInd) statusInd.textContent = `⏳ 等待 ${request.agent} 回复（最长约 5 分钟）...`;
+      if (statusInd) statusInd.textContent = isEn ? `⏳ Waiting for ${request.agent} reply (up to 5 mins)...` : `⏳ 等待 ${request.agent} 回复（最长约 5 分钟）...`;
       if (stopBtn) stopBtn.style.display = 'inline-block';
       const res = await fetch(`/api/chats/${encodeURIComponent(request.chatId)}/messages`, {
         method: 'POST',
@@ -2792,7 +2801,7 @@ class AgentTaskBoardApp {
       });
       if (res.status === 401 || res.status === 403) { retryAfterLogin(); return; }
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || '执行出错');
+      if (!res.ok) throw new Error(data.error || (isEn ? 'Execution error' : '执行出错'));
 
       const assistBubble = document.createElement('div');
       assistBubble.className = 'chat-message-item assistant';
@@ -2801,7 +2810,7 @@ class AgentTaskBoardApp {
       if (data.card) {
         assistHtml += `
           <div style="margin-top: 10px; padding: 8px 10px; background: var(--bg-card); border-left: 3px solid var(--primary); border-radius: 4px; font-size: 12px;">
-            📄 <strong>已固化为任务卡片</strong>：<code>${escapeHtml(data.card.cardId)}</code>
+            📄 <strong>${isEn ? 'Task card created' : '已固化为任务卡片'}</strong>：<code>${escapeHtml(data.card.cardId)}</code>
           </div>
         `;
       }
@@ -2809,28 +2818,28 @@ class AgentTaskBoardApp {
       assistBubble.innerHTML = `
         <div class="chat-bubble">${assistHtml}</div>
         <div class="chat-bubble-meta">
-          <span>Agent 助手</span>
-          <span>刚刚</span>
-          ${data.contextMode === 'history' ? '<span style="color: #f59e0b;">(历史拼接上下文)</span>' : ''}
+          <span>${isEn ? 'Agent Assistant' : 'Agent 助手'}</span>
+          <span>${tr('time.justNow', isEn ? 'just now' : '刚刚')}</span>
+          ${data.contextMode === 'history' ? `<span style="color: #f59e0b;">(${isEn ? 'History Stitched Context' : '历史拼接上下文'})</span>` : ''}
         </div>
       `;
       container.appendChild(assistBubble);
       container.scrollTop = container.scrollHeight;
 
       if (data.card) {
-        showToast(`已生成任务卡片 ${data.card.cardId}`);
+        showToast(isEn ? `Generated task card ${data.card.cardId}` : `已生成任务卡片 ${data.card.cardId}`);
       }
     } catch (error) {
       const message = error.name === 'AbortError'
-        ? (timedOut ? '等待回复超时，请检查 Agent 状态后重试' : '本次对话已停止')
-        : error.message || '网络请求异常，请重试';
-      notice(`❌ ${message}${request.card ? '；已生成的任务卡片保留为待启动。' : ''}`, true);
+        ? (timedOut ? (isEn ? 'Timeout waiting for reply, please check agent status' : '等待回复超时，请检查 Agent 状态后重试') : (isEn ? 'Chat execution stopped' : '本次对话已停止'))
+        : error.message || (isEn ? 'Network error, please retry' : '网络请求异常，请重试');
+      notice(`❌ ${message}${request.card ? (isEn ? '; generated task card kept as pending.' : '；已生成的任务卡片保留为待启动。') : ''}`, true);
       showToast(message);
     } finally {
       clearTimeout(timer);
       this._chatSending = false;
       if (this.chatRequestController === controller) this.chatRequestController = null;
-      if (statusInd) statusInd.textContent = '就绪';
+      if (statusInd) statusInd.textContent = tr('chat.statusReady', isEn ? 'Ready' : '就绪');
       if (stopBtn) stopBtn.style.display = 'none';
       if (sendBtn) sendBtn.disabled = false;
       inputContent?.focus();
@@ -2841,32 +2850,34 @@ class AgentTaskBoardApp {
   async stopChatExecution() {
     this.chatRequestController?.abort();
     if (!this.activeChatId) return;
+    const isEn = _getLanguage() === 'en';
     try {
       const res = await fetch(`/api/chats/${encodeURIComponent(this.activeChatId)}/stop`, {
         method: 'POST'
       });
       const data = await res.json();
-      showToast(data.message || '已终止执行');
+      showToast(data.message || (isEn ? 'Execution terminated' : '已终止执行'));
     } catch {
-      showToast('请求终止失败');
+      showToast(isEn ? 'Failed to request termination' : '请求终止失败');
     }
   }
 
   async loadChatHistory() {
+    const isEn = _getLanguage() === 'en';
     const loading = document.getElementById('chat-list-loading');
     const empty = document.getElementById('chat-list-empty');
     const container = document.getElementById('chat-history-container');
 
     if (loading) {
       loading.style.display = 'block';
-      loading.textContent = '正在加载…';
+      loading.textContent = _t('chat.loading');
     }
     if (empty) empty.style.display = 'none';
     if (container && !this.chatSessions.length) container.innerHTML = '';
 
     try {
       const res = await fetch('/api/chats');
-      if (!res.ok) throw new Error('读取会话列表失败');
+      if (!res.ok) throw new Error(isEn ? 'Failed to read chat sessions' : '读取会话列表失败');
       const data = await res.json();
       this.chatSessions = (data.chats || []).sort((a, b) =>
         (Date.parse(b.updatedAt || b.createdAt) || 0) - (Date.parse(a.updatedAt || a.createdAt) || 0)
@@ -2878,11 +2889,12 @@ class AgentTaskBoardApp {
       }
       this.renderChatHistory();
     } catch {
-      if (loading) loading.textContent = '加载失败，请点击刷新重试';
+      if (loading) loading.textContent = isEn ? 'Failed to load, click refresh to retry' : '加载失败，请点击刷新重试';
     }
   }
 
   renderChatHistory() {
+    const isEn = _getLanguage() === 'en';
     const container = document.getElementById('chat-history-container');
     const newButton = document.getElementById('btn-chat-new');
     if (newButton) {
@@ -2893,12 +2905,12 @@ class AgentTaskBoardApp {
     container.innerHTML = (this.chatSessions || []).map(c => `
           <div class="chat-history-item ${c.id === this.activeChatId ? 'active' : ''}" data-id="${escapeHtml(c.id)}">
             <button type="button" class="chat-session-tab btn-chat-select" role="tab" aria-selected="${c.id === this.activeChatId}" aria-controls="chat-main" data-id="${escapeHtml(c.id)}" title="${escapeHtml(c.title)}">
-              <span class="chat-session-title">${escapeHtml(c.title || '新对话')}</span>
+              <span class="chat-session-title">${escapeHtml(c.title || _t('chat.newChatTitle'))}</span>
               <span class="chat-session-meta">${escapeHtml(c.agent)} · ${formatRelativeTime(c.updatedAt || c.createdAt)}</span>
             </button>
             <div class="chat-history-actions">
-              <button type="button" class="btn-chat-rename" data-id="${escapeHtml(c.id)}" title="改名" aria-label="改名 ${escapeHtml(c.title)}">✎</button>
-              <button type="button" class="btn-chat-delete" data-id="${escapeHtml(c.id)}" title="删除" aria-label="删除 ${escapeHtml(c.title)}">×</button>
+              <button type="button" class="btn-chat-rename" data-id="${escapeHtml(c.id)}" title="${isEn ? 'Rename' : '改名'}" aria-label="${isEn ? 'Rename' : '改名'} ${escapeHtml(c.title)}">✎</button>
+              <button type="button" class="btn-chat-delete" data-id="${escapeHtml(c.id)}" title="${isEn ? 'Delete' : '删除'}" aria-label="${isEn ? 'Delete' : '删除'} ${escapeHtml(c.title)}">×</button>
             </div>
           </div>
         `).join('');
@@ -2914,7 +2926,7 @@ class AgentTaskBoardApp {
         btn.onclick = async () => {
           const id = btn.dataset.id;
           const currentTitle = this.chatSessions.find(chat => chat.id === id)?.title || '';
-          const newName = prompt('请输入新会话标题：', currentTitle);
+          const newName = prompt(_t('chat.renamePrompt'), currentTitle);
           if (!newName || !newName.trim() || newName.trim() === currentTitle) return;
 
           try {
@@ -2928,7 +2940,7 @@ class AgentTaskBoardApp {
               return;
             }
             if (updRes.ok) {
-              showToast('会话已改名');
+              showToast(isEn ? 'Chat session renamed' : '会话已改名');
               if (this.activeChatId === id) {
                 this.activeChatMeta.title = newName.trim();
                 document.getElementById('chat-current-title').textContent = newName.trim();
@@ -2942,7 +2954,7 @@ class AgentTaskBoardApp {
       container.querySelectorAll('.btn-chat-delete').forEach(btn => {
         btn.onclick = async () => {
           const id = btn.dataset.id;
-          if (!confirm('确定要删除该对话记录吗？')) return;
+          if (!confirm(_t('chat.deleteConfirm'))) return;
           try {
             const delRes = await fetch(`/api/chats/${encodeURIComponent(id)}`, {
               method: 'DELETE'
@@ -2952,7 +2964,7 @@ class AgentTaskBoardApp {
               return;
             }
             if (delRes.ok) {
-              showToast('会话已删除');
+              showToast(_t('chat.deletedToast'));
               if (this.activeChatId === id) {
                 this.resetNewChat();
               }
@@ -4903,7 +4915,122 @@ class AgentTaskBoardApp {
     const cleanDir = dir ? (dir.endsWith('\\') || dir.endsWith('/') ? dir.slice(0, -1) : dir) : '';
     const cleanSubdir = subdir.replace(/^[\\/]+|[\\/]+$/g, '') || 'tasks';
     const tasksPath = cleanDir ? `${cleanDir}${sep}${cleanSubdir}` : cleanSubdir;
-    const sampleMarker = markerTpl.replace('{id}', '任务唯一标识');
+    const isEn = _getLanguage() === 'en';
+    const sampleMarker = markerTpl.replace('{id}', isEn ? 'TASK_UNIQUE_ID' : '任务唯一标识');
+
+    if (isEn) {
+      return `# Agent Task Board Unified Collaboration Protocol
+
+When dispatching tasks, executing tasks, or receiving commands in this project, please adhere to the following standard collaboration protocol so that the Agent Task Board can track and orchestrate everything accurately.
+
+## 1. Task Dispatching Specification (Creating Task Cards)
+Create \`<id>.json\` (UTF-8 encoding, without BOM) inside the task directory \`${tasksPath}\`. The board uses the file creation timestamp as the task start time, so createdAt is not required:
+\`\`\`json
+{
+  "schema": 1,
+  "id": "Unique task identifier (e.g. feat-auth-20261105, safe file name characters only)",
+  "title": "Brief task title",
+  "source": "${source}",
+  "agent": "Optional, target Agent to execute this task (e.g. codex / antigravity / gemini / claude; defaults to board default: ${defaultAgent})",
+  "taskDoc": "${cleanSubdir}/task-doc-filename.md",
+  "feedbackDoc": "${cleanSubdir}/feedback-doc-filename.md",
+  "outputDoc": "${cleanSubdir}/unique-task-id.output.json",
+  "doneMarker": "${sampleMarker}",
+  "blockedPrefix": "${blockedPrefix}",
+  "progressPrefix": "${progressPrefix}",
+  "autoStart": ${autoStart},
+  "autoTrigger": false,
+  "parentIds": [],
+  "dependsOn": [],
+  "inputSchema": null,
+  "outputSchema": null,
+  "parameterVersion": null,
+  "inputVersions": {},
+  "requireInputParameters": true,
+  "maxRetries": ${taskRetries},
+  "retryDelaySeconds": ${retryDelay},
+  "totalStages": 4,
+  "staleAfterMinutes": ${staleMins},
+  "maxWatchHours": ${maxWatch}
+}
+\`\`\`
+- **Execution Parameter Inheritance**:
+  - Task cards **do not need** \`model\`, \`effort\`, or \`permission\` fields. Generated execution commands (\`command.txt\`) also **do not need** these 3 parameters.
+  - When a task starts, the system directly applies default configurations set on the board and within local Agent CLI environments (e.g., Codex automatically reads model configuration from \`~/.codex/config.toml\`), avoiding hardcoded values that break when switching models later.
+- **Chaining & Pipeline Automation (Mode A)**:
+  - Independent or initial tasks: keep \`"autoTrigger": false, "parentIds": [], "dependsOn": []\`.
+  - Downstream dependent tasks (triggered automatically once upstream finishes): set \`"autoTrigger": true\`, and list upstream task IDs in \`"parentIds"\` and \`"dependsOn"\` arrays (e.g. \`["docs-reorg-20261116"]\`).
+  - Supports 1-to-N and N-to-1 dependencies. Downstream executes only after all direct parent tasks complete and required parameters validate. Dependency fields are merged and deduplicated; the board DAG and scheduler share the same dependency graph.
+  - \`inputSchema\` validates inputs grouped by parent task ID, while \`outputSchema\` validates this task's output parameters (or null if unspecified). Supports type, properties, required, additionalProperties, items, enum, const, numeric ranges, and string lengths.
+  - \`parameterVersion\` declares this task's output version; \`inputVersions\` declares expected parent task versions, e.g., \`{"upstreamTaskId":"v1"}\`. Valid parameter documents are required by default for linked tasks; missing, invalid, or mismatched versions will block dispatch.
+  - \`maxRetries\` (0–10) and \`retryDelaySeconds\` (0–3600s) override board defaults; 0 retries means failure will not auto-retry.
+
+## 2. Task Execution & Status Feedback Protocol (Write to feedbackDoc)
+The executing Agent reports progress in the Markdown document specified by \`feedbackDoc\`:
+- **Progress Stage**: Append \`${progressPrefix} Stage description\` at the start of a line (append one line per stage).
+- **Task Completed**: Once all work is done and verified, append the completion marker on its own line at the end of the document (matching doneMarker exactly):
+  \`${sampleMarker}\`
+- **Encountered Blocked**: If blocked and unable to continue, append the blocked reason on its own line at the end:
+  \`${blockedPrefix} Specific reason for blockage\`
+- **Security Constraints**: Never enclose completion or blocked markers within Markdown code blocks (\`\`\`). The board only reads cards and documents and will not modify your task documents.
+- **Reading Current Input**: Upon startup, read the UTF-8 JSON document referenced by the environment variable \`AGENT_TASK_INPUT\`, using \`inputParameters\` grouped by parent task ID (\`inputParameterFiles\` is for provenance tracking). Each execution attempt receives an isolated input snapshot.
+- **Output Parameters**: Before finishing, write a UTF-8 JSON object to \`outputDoc\`: \`{ "schema": 1, "taskId": "THIS_TASK_ID", "runId": "ACTUAL_AGENT_TASK_RUN_ID", "version": "configured parameterVersion", "completedAt": "ISO_TIMESTAMP", "parameters": { ... } }\`. If no version is configured, omit version. Parameters must satisfy outputSchema. Append the completion marker only after parameters are written, then exit with code 0. Downstream tasks receive these parameters; do not expose secrets or passwords.
+- **Completion Criteria**: Tasks launched by the board must both exit with status code 0 and contain the completion marker in this run's feedback; legacy markers or markers from failed runs will not unlock downstream tasks.
+
+## 3. Command Recording Protocol (Pre-generated command.txt)
+When dispatching/generating a task card, the dispatching Agent (e.g. Claude) **must simultaneously create \`<task-id>.command.txt\` in the same directory** (\`${tasksPath}${sep}<task-id>.command.txt\`, UTF-8 without BOM). Write the complete single-line CLI command and prerequisites in advance (return value placeholder: "To be filled after execution"). The task board can then directly read and execute this command upon manual start or upstream auto-trigger!
+- **[Command] Must be a Pure Single-Line CLI String**:
+  Directly beneath the \`[Command]\` block, write **one single complete CLI command line** (starting directly with an executable, e.g. \`codex exec ... "prompt..."\` or \`agy ... "prompt..."\`). The executor passes arguments directly without a shell; do not use pipes, redirections, compound commands, or shell variable expansions.
+  ⚠️ **Strictly forbidden** to write segmented Chinese/English labels like "Tool:", "Args:", "Prompt:" inside this block; otherwise the process executor will fail to parse and execute!
+- **[Prerequisites] Specification**:
+  Must include working directory, upstream dependencies, and auto-trigger mode (e.g., \`- Auto-trigger: Enabled (executes automatically when upstream tasks finish)\`).
+- **[Return Value] Placeholder**:
+  Initially fill with "To be filled after execution". The executing Agent will append exit code and summary upon completion.
+- **Security Reminder**: Never write passwords, tokens, or sensitive credentials into \`command.txt\`.
+- **Parameter Conventions**: Prompts must instruct the executing Agent to read \`AGENT_TASK_INPUT\` and include the runtime \`AGENT_TASK_RUN_ID\` in its output. Agents/scripts should inspect env vars directly rather than relying on shell expansion. If \`command.txt\` is missing, the board generates a command based on card parameters and the default Agent settings.
+
+## 4. Launch & Chaining (Fully Automated Mode A Pipeline)
+- New task cards use the current default \`autoStart\` (${autoStart}). If false, tasks wait for user click "Start" (supports multi-selection batch start).
+- **Mode A (Fully Automated Pipeline Flow)**:
+  1. The initial task starts with the executing Agent, continuously appending \`${progressPrefix}\` to feedback;
+  2. The initial task writes output parameters, appends \`${sampleMarker}\`, and exits normally with code 0; the board verifies completion and marks it \`Completed\`;
+  3. Downstream tasks with \`"autoTrigger": true\` (or global auto-trigger enabled) enter the execution queue once all upstream dependencies complete and parameter schemas pass, scheduling up to maximum concurrency;
+  4. The board provides an input snapshot for each attempt and launches the child process. Stopping a task cancels queuing or terminates the process; failed tasks retry according to limits. Queued tasks resume after service restart; interrupted tasks pause for manual recovery.
+
+Example 1 (Codex command):
+\`\`\`text
+[Command]
+codex exec -s workspace-write --skip-git-repo-check "Read input from AGENT_TASK_INPUT first, then execute task doc ${cleanSubdir}/task-doc.md. Write feedback to ${cleanSubdir}/feedback-doc.md, appending ${progressPrefix} at each stage. Upon completion, write outputDoc according to outputSchema and parameterVersion using AGENT_TASK_RUN_ID, append ${sampleMarker} on a new line and exit with code 0; write ${blockedPrefix} reason if blocked. Do not put markers in code blocks."
+
+[Prerequisites]
+- Workspace: Project root
+- Dependencies: UpstreamTaskId (or 'None')
+- Auto-trigger: Enabled (executes automatically when upstream tasks finish)
+- Environment: Node.js, Git, Codex CLI
+- Notes: Must be single-line CLI format (no hardcoded model/effort/permission)
+
+[Return Value]
+To be filled after execution
+\`\`\`
+
+Example 2 (Agy command):
+\`\`\`text
+[Command]
+agy --print "Read input from AGENT_TASK_INPUT first, then execute task doc ${cleanSubdir}/task-doc.md. Write feedback to ${cleanSubdir}/feedback-doc.md, appending ${progressPrefix} at each stage. Upon completion, write outputDoc according to outputSchema and parameterVersion using AGENT_TASK_RUN_ID, append ${sampleMarker} on a new line and exit with code 0; write ${blockedPrefix} reason if blocked. Do not put markers in code blocks."
+
+[Prerequisites]
+- Workspace: Project root
+- Dependencies: None
+- Auto-trigger: Disabled (manual launch)
+- Environment: Node.js, Git, Agy CLI configured and authenticated
+- Notes: Must be single-line CLI format (no hardcoded --effort or --model)
+
+[Return Value]
+To be filled after execution
+\`\`\`
+The "Execution Command" tab in the task drawer reads and displays content from this file.
+`;
+    }
 
     return `# 任务看板 Agent 统一协作协议
 
@@ -5036,12 +5163,12 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
       }
       const success = await copyToClipboard(text);
       if (success) {
-        showToast('已复制 Agent 标准协作协议 Prompt');
+        showToast(_getLanguage() === 'en' ? 'Copied Agent Collaboration Protocol Prompt' : '已复制 Agent 标准协作协议 Prompt');
       } else {
-        showToast('复制失败，请手动从下方预览框复制');
+        showToast(_getLanguage() === 'en' ? 'Copy failed, please copy manually' : '复制失败，请手动从下方预览框复制');
       }
     } catch {
-      showToast('获取 Prompt 失败');
+      showToast(_getLanguage() === 'en' ? 'Copy failed' : '获取 Prompt 失败');
     }
   }
 
@@ -5255,6 +5382,7 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
     if (tableWrap) tableWrap.style.display = 'block';
     if (emptyEl) emptyEl.style.display = 'none';
 
+    const isEn = _getLanguage() === 'en';
     if (tbody) {
       tbody.innerHTML = this.allTags.map(item => `
         <tr style="border-bottom: 1px solid var(--border-color);">
@@ -5263,9 +5391,9 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
           </td>
           <td style="padding: 8px 12px; text-align: center; color: var(--text-secondary);">${item.count}</td>
           <td style="padding: 8px 12px; text-align: right;">
-            <button type="button" class="btn btn-sm btn-rename-tag" data-tag="${escapeHtml(item.tag)}" style="margin-right: 6px; font-size: 11.5px; padding: 2px 6px;">重命名</button>
-            <button type="button" class="btn btn-sm btn-merge-tag" data-tag="${escapeHtml(item.tag)}" style="margin-right: 6px; font-size: 11.5px; padding: 2px 6px;">合并</button>
-            <button type="button" class="btn btn-sm btn-delete-tag" data-tag="${escapeHtml(item.tag)}" style="font-size: 11.5px; padding: 2px 6px; color: #dc3545;">删除</button>
+            <button type="button" class="btn btn-sm btn-rename-tag" data-tag="${escapeHtml(item.tag)}" style="margin-right: 6px; font-size: 11.5px; padding: 2px 6px;">${isEn ? 'Rename' : '重命名'}</button>
+            <button type="button" class="btn btn-sm btn-merge-tag" data-tag="${escapeHtml(item.tag)}" style="margin-right: 6px; font-size: 11.5px; padding: 2px 6px;">${isEn ? 'Merge' : '合并'}</button>
+            <button type="button" class="btn btn-sm btn-delete-tag" data-tag="${escapeHtml(item.tag)}" style="font-size: 11.5px; padding: 2px 6px; color: #dc3545;">${isEn ? 'Delete' : '删除'}</button>
           </td>
         </tr>
       `).join('');
@@ -5278,11 +5406,12 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
   }
 
   async handleRenameTag(oldTag) {
-    const newName = window.prompt(`重命名标签 "${oldTag}"：`, oldTag);
+    const isEn = _getLanguage() === 'en';
+    const newName = window.prompt(isEn ? `Rename tag "${oldTag}":` : `重命名标签 "${oldTag}"：`, oldTag);
     if (newName === null) return;
     const trimmed = newName.trim();
     if (!trimmed) {
-      showToast('新标签名称不能为空');
+      showToast(_t('tagManage.emptyName'));
       return;
     }
     if (trimmed.toLowerCase() === oldTag.toLowerCase()) return;
@@ -5299,26 +5428,27 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
       }
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
-        showToast(data.error || '重命名失败');
+        showToast(data.error || _t('tagManage.renameFailed'));
         return;
       }
-      showToast(`已重命名为 "${trimmed}"`);
+      showToast(_t('tagManage.renamedToast', { tag: trimmed }));
       await this.openTagManageModal();
     } catch {
-      showToast('网络请求失败');
+      showToast(isEn ? 'Network error' : '网络请求失败');
     }
   }
 
   async handleMergeTag(sourceTag) {
-    const targetTag = window.prompt(`请指定将标签 "${sourceTag}" 合并入的目标标签名称：`);
+    const isEn = _getLanguage() === 'en';
+    const targetTag = window.prompt(_t('tagManage.mergePrompt', { tag: sourceTag }));
     if (targetTag === null) return;
     const trimmed = targetTag.trim();
     if (!trimmed) {
-      showToast('目标标签名称不能为空');
+      showToast(_t('tagManage.emptyTarget'));
       return;
     }
     if (trimmed.toLowerCase() === sourceTag.toLowerCase()) {
-      showToast('不能与原标签相同');
+      showToast(_t('tagManage.sameTarget'));
       return;
     }
 
@@ -5334,18 +5464,19 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
       }
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
-        showToast(data.error || '合并失败');
+        showToast(data.error || _t('tagManage.mergeFailed'));
         return;
       }
-      showToast(`已成功合并入 "${trimmed}"`);
+      showToast(_t('tagManage.mergedToast', { tag: trimmed }));
       await this.openTagManageModal();
     } catch {
-      showToast('网络请求失败');
+      showToast(isEn ? 'Network error' : '网络请求失败');
     }
   }
 
   async handleDeleteTag(tagToDelete) {
-    if (!window.confirm(`确定要全局删除标签 "${tagToDelete}" 吗？所有卡片将不再包含此标签。`)) {
+    const isEn = _getLanguage() === 'en';
+    if (!window.confirm(_t('tagManage.deleteConfirm', { tag: tagToDelete }))) {
       return;
     }
 
@@ -5359,13 +5490,13 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
       }
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
-        showToast(data.error || '删除失败');
+        showToast(data.error || _t('tagManage.deleteFailed'));
         return;
       }
-      showToast(`标签 "${tagToDelete}" 已删除`);
+      showToast(_t('tagManage.deletedToast', { tag: tagToDelete }));
       await this.openTagManageModal();
     } catch {
-      showToast('网络请求失败');
+      showToast(isEn ? 'Network error' : '网络请求失败');
     }
   }
 
@@ -5392,6 +5523,7 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
   }
 
   async fetchHistoryTasks() {
+    const isEn = _getLanguage() === 'en';
     const q = document.getElementById('history-filter-q')?.value?.trim() || '';
     const tag = document.getElementById('history-filter-tag')?.value?.trim() || '';
     const status = document.getElementById('history-filter-status')?.value?.trim() || '';
@@ -5399,7 +5531,7 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
     const listEl = document.getElementById('history-task-list');
     const countEl = document.getElementById('history-task-count');
     if (listEl) {
-      listEl.innerHTML = '<div style="padding: 16px; text-align: center; color: var(--text-muted); font-size: 12px;">加载中...</div>';
+      listEl.innerHTML = `<div style="padding: 16px; text-align: center; color: var(--text-muted); font-size: 12px;">${_t('history.loading')}</div>`;
     }
 
     try {
@@ -5418,7 +5550,7 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
 
       if (!listEl) return;
       if (tasks.length === 0) {
-        listEl.innerHTML = '<div style="padding: 24px; text-align: center; color: var(--text-muted); font-size: 12px;">没有匹配的历史卡片</div>';
+        listEl.innerHTML = `<div style="padding: 24px; text-align: center; color: var(--text-muted); font-size: 12px;">${_t('history.noMatches')}</div>`;
         return;
       }
 
@@ -5438,7 +5570,7 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
             </div>
             <div class="history-item-meta">
               <span style="font-family: monospace;">${escapeHtml(t.id)}</span>
-              ${t.archived ? '<span style="color: #D97706;">[已归档]</span>' : ''}
+              ${t.archived ? `<span style="color: #D97706;">${_t('history.archivedBadge')}</span>` : ''}
               <span>${formatRelativeTime(t.createdAt)}</span>
             </div>
             ${tagsHtml ? `<div style="display: flex; gap: 4px; margin-top: 4px;">${tagsHtml}</div>` : ''}
@@ -5447,12 +5579,13 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
       }).join('');
     } catch {
       if (listEl) {
-        listEl.innerHTML = '<div style="padding: 16px; text-align: center; color: #dc3545; font-size: 12px;">加载历史卡片失败</div>';
+        listEl.innerHTML = `<div style="padding: 16px; text-align: center; color: #dc3545; font-size: 12px;">${_t('history.loadFailed')}</div>`;
       }
     }
   }
 
   async selectHistoryTask(taskId) {
+    const isEn = _getLanguage() === 'en';
     const task = this.historyTasks?.find(t => t.id === taskId);
     if (!task) return;
     this.selectedHistoryTask = task;
@@ -5467,7 +5600,7 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
     if (form) form.style.display = 'block';
 
     const sourceBadge = document.getElementById('history-source-badge');
-    if (sourceBadge) sourceBadge.textContent = `来自: ${task.id}`;
+    if (sourceBadge) sourceBadge.textContent = `${_t('history.fromPrefix')}${task.id}`;
 
     const newIdInput = document.getElementById('history-new-id');
     const newTitleInput = document.getElementById('history-new-title');
@@ -5476,27 +5609,28 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
     const newTaskContent = document.getElementById('history-new-task-content');
 
     if (newIdInput) newIdInput.value = `${task.id}-copy-${Date.now().toString(36).slice(-4)}`;
-    if (newTitleInput) newTitleInput.value = `${task.title} (副本)`;
+    if (newTitleInput) newTitleInput.value = `${task.title}${_t('history.copySuffix')}`;
     if (newAgentSelect) newAgentSelect.value = task.agent || task.source || 'custom-agent';
     if (newTagsInput) newTagsInput.value = (task.tags || []).join(', ');
 
     if (newTaskContent) {
-      newTaskContent.value = '读取中...';
+      newTaskContent.value = _t('history.readingDoc');
       try {
         const detailRes = await fetch(`/api/tasks/${encodeURIComponent(task.id)}`);
         if (detailRes.ok) {
           const detailData = await detailRes.json();
-          newTaskContent.value = detailData.taskContent || `# ${task.title}\n\n任务 ID：\`${task.id}\`\n\n## 需求\n`;
+          newTaskContent.value = detailData.taskContent || `# ${task.title}\n\n${isEn ? 'Task ID' : '任务 ID'}：\`${task.id}\`\n\n## ${isEn ? 'Requirements' : '需求'}\n`;
         } else {
-          newTaskContent.value = `# ${task.title}\n\n## 需求\n`;
+          newTaskContent.value = `# ${task.title}\n\n## ${isEn ? 'Requirements' : '需求'}\n`;
         }
       } catch {
-        newTaskContent.value = `# ${task.title}\n\n## 需求\n`;
+        newTaskContent.value = `# ${task.title}\n\n## ${isEn ? 'Requirements' : '需求'}\n`;
       }
     }
   }
 
   async submitDuplicateTask() {
+    const isEn = _getLanguage() === 'en';
     const newTaskId = document.getElementById('history-new-id')?.value?.trim();
     const title = document.getElementById('history-new-title')?.value?.trim();
     const agent = document.getElementById('history-new-agent')?.value?.trim();
@@ -5508,7 +5642,7 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
 
     if (!newTaskId) {
       if (errorEl) {
-        errorEl.textContent = '新任务 ID 不能为空';
+        errorEl.textContent = _t('history.emptyIdError');
         errorEl.style.display = 'block';
       }
       return;
@@ -5516,7 +5650,7 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
 
     if (!/^[a-zA-Z0-9_\-]+$/.test(newTaskId)) {
       if (errorEl) {
-        errorEl.textContent = '任务 ID 仅允许包含字母、数字、下划线和短横线';
+        errorEl.textContent = _t('history.invalidIdError');
         errorEl.style.display = 'block';
       }
       return;
@@ -5529,7 +5663,7 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
     const payload = {
       sourceTaskId: this.selectedHistoryTask?.id,
       newTaskId,
-      title: title || '新任务',
+      title: title || (isEn ? 'New Task' : '新任务'),
       agent: agent || 'custom-agent',
       tags,
       taskDocContent
@@ -5550,13 +5684,13 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         if (errorEl) {
-          errorEl.textContent = data.error || '创建任务失败';
+          errorEl.textContent = data.error || (isEn ? 'Failed to create task' : '创建任务失败');
           errorEl.style.display = 'block';
         }
         return;
       }
 
-      showToast(`任务 "${newTaskId}" 创建成功！`);
+      showToast(_t('history.createdSuccess', { id: newTaskId }));
       this.closeHistoryModal();
       await this.triggerManualRefresh();
     } catch {
@@ -6287,9 +6421,10 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
   }
 
   openScheduleModal(taskIds = null) {
+    const isEn = _getLanguage() === 'en';
     const ids = taskIds && taskIds.length ? taskIds : [...this.selectedTaskIds];
     if (!ids || ids.length === 0) {
-      showToast('请先选择至少一个任务卡片');
+      showToast(isEn ? 'Please select at least one task card first' : '请先选择至少一个任务卡片');
       return;
     }
     this.scheduleModalTaskIds = ids;
@@ -6313,7 +6448,7 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
     if (clearBtn) {
       if (scheduledCount > 0) {
         clearBtn.style.display = 'inline-block';
-        clearBtn.textContent = `✕ 取消已设定时 (${scheduledCount})`;
+        clearBtn.textContent = isEn ? `✕ Cancel Scheduled (${scheduledCount})` : `✕ 取消已设定时 (${scheduledCount})`;
       } else {
         clearBtn.style.display = 'none';
       }
@@ -6355,6 +6490,7 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
   }
 
   updateSchedulePreview() {
+    const isEn = _getLanguage() === 'en';
     const previewText = document.getElementById('schedule-preview-text');
     const previewHint = document.getElementById('schedule-preview-hint');
     const submitBtn = document.getElementById('btn-schedule-modal-submit');
@@ -6369,14 +6505,14 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
         const d = new Date(targetTime);
         const diffMin = Math.round(this.scheduleSelectedDelay);
         if (previewText) {
-          previewText.textContent = `${formatDateTime(d.toISOString())} (${diffMin} 分钟后)`;
+          previewText.textContent = isEn ? `${formatDateTime(d.toISOString())} (in ${diffMin} mins)` : `${formatDateTime(d.toISOString())} (${diffMin} 分钟后)`;
         }
         if (previewHint) {
-          previewHint.textContent = `到达预定时间后，系统将自动唤醒并调度执行这 ${this.scheduleModalTaskIds.length} 个任务。`;
+          previewHint.textContent = isEn ? `When the scheduled time arrives, the system will wake up and execute these ${this.scheduleModalTaskIds.length} tasks.` : `到达预定时间后，系统将自动唤醒并调度执行这 ${this.scheduleModalTaskIds.length} 个任务。`;
         }
         submitBtn?.removeAttribute('disabled');
       } else {
-        if (previewText) previewText.textContent = '请选择或输入延时时长';
+        if (previewText) previewText.textContent = isEn ? 'Please select or enter delay duration' : '请选择或输入延时时长';
         submitBtn?.setAttribute('disabled', 'true');
       }
     } else {
@@ -6385,44 +6521,45 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
       if (val) {
         const parsed = new Date(val).getTime();
         if (Number.isNaN(parsed)) {
-          if (previewText) previewText.textContent = '无效的时间格式';
+          if (previewText) previewText.textContent = isEn ? 'Invalid datetime format' : '无效的时间格式';
           submitBtn?.setAttribute('disabled', 'true');
         } else if (parsed <= now) {
-          if (previewText) previewText.textContent = '⚠️ 启动时间必须晚于当前时间';
+          if (previewText) previewText.textContent = isEn ? '⚠️ Scheduled time must be later than current time' : '⚠️ 启动时间必须晚于当前时间';
           submitBtn?.setAttribute('disabled', 'true');
         } else {
           const diffSec = Math.round((parsed - now) / 1000);
           let diffStr = '';
-          if (diffSec < 60) diffStr = `${diffSec} 秒`;
-          else if (diffSec < 3600) diffStr = `${Math.ceil(diffSec / 60)} 分钟`;
+          if (diffSec < 60) diffStr = isEn ? `${diffSec} seconds` : `${diffSec} 秒`;
+          else if (diffSec < 3600) diffStr = isEn ? `${Math.ceil(diffSec / 60)} minutes` : `${Math.ceil(diffSec / 60)} 分钟`;
           else {
             const h = Math.floor(diffSec / 3600);
             const m = Math.ceil((diffSec % 3600) / 60);
-            diffStr = `${h} 小时${m > 0 ? m + '分' : ''}`;
+            diffStr = isEn ? `${h}h${m > 0 ? ' ' + m + 'm' : ''}` : `${h} 小时${m > 0 ? m + '分' : ''}`;
           }
           if (previewText) {
-            previewText.textContent = `${formatDateTime(new Date(parsed).toISOString())} (约 ${diffStr}后)`;
+            previewText.textContent = isEn ? `${formatDateTime(new Date(parsed).toISOString())} (in ~${diffStr})` : `${formatDateTime(new Date(parsed).toISOString())} (约 ${diffStr}后)`;
           }
           if (previewHint) {
-            previewHint.textContent = `到达预定时间后，系统将自动唤醒并调度执行这 ${this.scheduleModalTaskIds.length} 个任务。`;
+            previewHint.textContent = isEn ? `When the scheduled time arrives, the system will wake up and execute these ${this.scheduleModalTaskIds.length} tasks.` : `到达预定时间后，系统将自动唤醒并调度执行这 ${this.scheduleModalTaskIds.length} 个任务。`;
           }
           submitBtn?.removeAttribute('disabled');
         }
       } else {
-        if (previewText) previewText.textContent = '请选择指定时间点';
+        if (previewText) previewText.textContent = isEn ? 'Please select a specific start time' : '请选择指定时间点';
         submitBtn?.setAttribute('disabled', 'true');
       }
     }
   }
 
   async submitSchedule() {
+    const isEn = _getLanguage() === 'en';
     const ids = this.scheduleModalTaskIds;
     if (!ids || ids.length === 0) return;
 
     let payload = { ids };
     if (this.scheduleActiveTab === 'delay') {
       if (!this.scheduleSelectedDelay || this.scheduleSelectedDelay <= 0) {
-        showToast('请选择或输入有效的延时时长');
+        showToast(isEn ? 'Please select or enter a valid delay' : '请选择或输入有效的延时时长');
         return;
       }
       payload.delayMinutes = this.scheduleSelectedDelay;
@@ -6430,12 +6567,12 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
       const dtInput = document.getElementById('schedule-datetime-input');
       const val = dtInput?.value;
       if (!val) {
-        showToast('请选择指定启动时间');
+        showToast(isEn ? 'Please select a specific start time' : '请选择指定启动时间');
         return;
       }
       const parsed = new Date(val);
       if (Number.isNaN(parsed.getTime()) || parsed.getTime() <= Date.now()) {
-        showToast('启动时间必须晚于当前时间');
+        showToast(isEn ? 'Start time must be later than current time' : '启动时间必须晚于当前时间');
         return;
       }
       payload.scheduledAt = parsed.toISOString();
@@ -6454,10 +6591,10 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
       if (!res.ok) {
         const errEl = document.getElementById('schedule-error-msg');
         if (errEl) {
-          errEl.textContent = data.error || '设置定时失败';
+          errEl.textContent = data.error || (isEn ? 'Failed to set schedule' : '设置定时失败');
           errEl.style.display = 'block';
         } else {
-          showToast(data.error || '设置定时失败');
+          showToast(data.error || (isEn ? 'Failed to set schedule' : '设置定时失败'));
         }
         return;
       }
@@ -6468,15 +6605,16 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
       this.renderSelectionControls();
       this.updateCanvasSelectionUI();
       if (data.snapshot) this.handleSnapshot(data.snapshot);
-      showToast(`已成功定时 ${ids.length} 个任务`);
+      showToast(_t('schedule.successToast', { n: ids.length }));
     } catch {
-      showToast('设置定时启动请求失败');
+      showToast(isEn ? 'Schedule request failed' : '设置定时启动请求失败');
     } finally {
       if (submitBtn) submitBtn.disabled = false;
     }
   }
 
   async cancelScheduleTasks(ids) {
+    const isEn = _getLanguage() === 'en';
     const targetIds = Array.isArray(ids) ? ids : [ids];
     if (!targetIds.length) return;
     try {
@@ -6487,14 +6625,14 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
       });
       const data = await res.json();
       if (!res.ok) {
-        showToast(data.error || '取消定时启动失败');
+        showToast(data.error || (isEn ? 'Failed to cancel schedule' : '取消定时启动失败'));
         return;
       }
       this.closeScheduleModal();
       if (data.snapshot) this.handleSnapshot(data.snapshot);
-      showToast(`已取消 ${targetIds.length} 个任务的定时计划`);
+      showToast(_t('schedule.cancelToast'));
     } catch {
-      showToast('取消定时启动请求失败');
+      showToast(isEn ? 'Cancel schedule request failed' : '取消定时启动请求失败');
     }
   }
 }

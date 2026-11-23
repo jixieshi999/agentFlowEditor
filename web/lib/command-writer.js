@@ -141,16 +141,16 @@ export function readTaskCommandFile(workDirectory, taskId, taskSubdir = 'tasks')
 
   try {
     const raw = fs.readFileSync(commandFilePath, 'utf8');
-    const cmdMatch = raw.match(/【命令】\s*\r?\n([\s\S]*?)(?=\r?\n【|$)/);
-    const condMatch = raw.match(/【前置条件】\s*\r?\n([\s\S]*?)(?=\r?\n【|$)/);
-    const retMatch = raw.match(/【返回值】\s*\r?\n([\s\S]*?)(?=\r?\n【|$)/);
-    const promptMatch = raw.match(/【任务提示词】\s*\r?\n([^\r\n]+)/);
+    const cmdMatch = raw.match(/(?:【命令】|\[Command\])\s*\r?\n([\s\S]*?)(?=\r?\n(?:【|\[)|$)/i);
+    const condMatch = raw.match(/(?:【前置条件】|\[Prerequisites\])\s*\r?\n([\s\S]*?)(?=\r?\n(?:【|\[)|$)/i);
+    const retMatch = raw.match(/(?:【返回值】|\[Return Value\])\s*\r?\n([\s\S]*?)(?=\r?\n(?:【|\[)|$)/i);
+    const promptMatch = raw.match(/(?:【任务提示词】|\[Managed Prompt\])\s*\r?\n([^\r\n]+)/i);
 
     const commandLineText = cmdMatch ? cmdMatch[1].trim() : '';
     const conditionsText = condMatch ? condMatch[1].trim() : '';
     const returnValue = retMatch ? retMatch[1].trim() : '';
 
-    const autoTrigger = conditionsText.includes('自动触发模式: 开启');
+    const autoTrigger = conditionsText.includes('自动触发模式: 开启') || /auto-?trigger\s*:\s*(?:enabled|true|on)/i.test(conditionsText);
 
     return {
       filePath: commandFilePath,
