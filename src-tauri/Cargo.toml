@@ -1,0 +1,47 @@
+[package]
+name = "agent-flow-editor"
+version = "1.0.0"
+description = "Native desktop runtime for Agent Flow Editor"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "agent_flow_editor_lib"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+axum = { version = "0.8", features = ["http1", "json", "tokio"] }
+chrono = { version = "0.4", features = ["serde"] }
+encoding_rs = "0.8"
+futures-util = "0.3"
+include_dir = "0.7"
+mime_guess = "2"
+notify = "8"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+url = "2"
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }

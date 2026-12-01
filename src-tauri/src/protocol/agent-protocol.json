@@ -1,0 +1,79 @@
+{
+  "protocolVersion": 1,
+  "taskDirectory": "NATIVE_TEMPLATE_DIRECTORY",
+  "commandFilePattern": "NATIVE_TEMPLATE_DIRECTORY/{id}.command.txt",
+  "commandSpec": {
+    "pattern": "NATIVE_TEMPLATE_DIRECTORY/{id}.command.txt",
+    "description": "执行命令记录文件（UTF-8，无 BOM），记录执行命令、前置条件与返回值，严禁记录敏感密钥",
+    "sections": {
+      "command": "调用自身时使用的完整命令文本（如 Codex 或 Agy 调用命令与完整参数）",
+      "preconditions": "执行该命令前必须满足的条件（工作目录、环境变量、依赖或权限等；无则写“无”）",
+      "returnValue": "命令执行结束后的退出码及输出摘要（启动时写“待执行结束后补充”，结束后补写）"
+    }
+  },
+  "defaultSource": "NATIVE_TEMPLATE_SOURCE",
+  "supportedSources": [
+    "NATIVE_TEMPLATE_SOURCES"
+  ],
+  "doneMarkerTemplate": "NATIVE_TEMPLATE_DONE",
+  "blockedPrefix": "NATIVE_TEMPLATE_BLOCKED",
+  "progressPrefix": "NATIVE_TEMPLATE_PROGRESS",
+  "defaultAutoStart": true,
+  "chainSpec": {
+    "storage": ".state/chains.json",
+    "rule": "所有连入前置任务完成且所需参数有效后才可启动，支持一对多和多对一；页面连线与执行判断使用同一依赖图，任务卡片保持只读"
+  },
+  "parameterSpec": {
+    "outputDoc": "<id>.output.json",
+    "format": "{ schema: 1, taskId, runId, version, completedAt, parameters: { ... } }",
+    "input": "从 AGENT_TASK_INPUT 指向的本次输入快照读取，按前置任务 ID 聚合到 inputParameters",
+    "inputEnvironmentVariable": "AGENT_TASK_INPUT",
+    "runEnvironmentVariable": "AGENT_TASK_RUN_ID",
+    "inputSnapshotPattern": ".state/runs/<runId>.attempt-<attempt>.input.json",
+    "inputSchema": "校验按前置任务 ID 分组的 inputParameters，null 表示不指定",
+    "outputSchema": "校验本任务 parameters，null 表示不指定",
+    "parameterVersion": "配置后输出文档的 version 必须与此值一致；未配置可省略 version",
+    "inputVersions": "前置任务 ID 到期望 version 的对象",
+    "requireInputParameters": true,
+    "supportedSchemaKeywords": [
+      "type",
+      "properties",
+      "required",
+      "additionalProperties",
+      "items",
+      "enum",
+      "const",
+      "minimum",
+      "maximum",
+      "minLength",
+      "maxLength",
+      "minItems",
+      "maxItems",
+      "description",
+      "title",
+      "$schema"
+    ],
+    "validationFailure": "缺失必需参数、Schema 校验失败或版本不符时阻止启动下游",
+    "outputOrder": "先写本次输出参数，再追加完成标记，最后以退出码 0 结束；旧输出不能替代本次输出"
+  },
+  "executionSpec": {
+    "maxConcurrentTasks": 82119,
+    "maxRetries": 82120,
+    "retryDelaySeconds": 82121,
+    "taskOverrides": [
+      "maxRetries",
+      "retryDelaySeconds"
+    ],
+    "completion": "本次进程成功退出且本次反馈包含完成标记",
+    "batchStart": "支持多选启动；依赖未完成或参数无效时等待条件满足",
+    "cancellation": "取消排队或终止正在执行的进程",
+    "restartRecovery": "恢复排队任务；执行中断的任务等待用户手动恢复",
+    "runRecords": ".state/runs/<runId>.run.json",
+    "feedbackWrites": "进度与终态标记由执行 Agent 追加，看板不会写入反馈文档"
+  },
+  "defaultTimeouts": {
+    "staleAfterMinutes": 82118,
+    "maxWatchHours": 82117
+  },
+  "notes": "任务看板使用本规范进行任务派发与状态监控。开始时间由看板直接读取卡片文件的创建时间，无需在卡片中填写 createdAt（填了也不作为开始时间）。执行命令保存在卡片同目录下的 <id>.command.txt（包含命令文本、前置条件与返回值说明，严禁包含密钥）。任务卡片和回馈文档保持只读。"
+}

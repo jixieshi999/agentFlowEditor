@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>登录 Agent Flow Editor</title>
+  <style>
+    :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+    main { max-width: 24rem; margin: 14vh auto; padding: 1.25rem; }
+    form { display: grid; gap: 0.75rem; }
+    input, button { font: inherit; padding: 0.7rem; border: 1px solid GrayText; border-radius: 0.4rem; }
+    p { min-height: 1.5rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>登录 Agent Flow Editor</h1>
+    <form>
+      <label for="password">桌面应用的访问口令</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+      <button type="submit">登录</button>
+      <p role="status"></p>
+    </form>
+  </main>
+  <script>
+    const form = document.querySelector('form');
+    const status = document.querySelector('[role="status"]');
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      const button = form.querySelector('button');
+      button.disabled = true;
+      try {
+        const response = await fetch('/api/auth/login', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: form.elements.password.value })
+        });
+        if (response.ok) {
+          location.replace('/');
+          return;
+        }
+        const error = await response.json();
+        status.textContent = error.error || '登录失败';
+      } catch {
+        status.textContent = '无法连接桌面服务';
+      } finally {
+        button.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

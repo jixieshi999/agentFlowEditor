@@ -6,7 +6,9 @@
   "scripts": {
     "start": "npm start --prefix web",
     "dev": "npm run dev --prefix web",
-    "test": "npm test --prefix web"
+    "test": "npm test --prefix web",
+    "desktop:icons": "node scripts/generate-desktop-icons.mjs",
+    "desktop:check": "node scripts/check-desktop.mjs"
   },
   "keywords": [
     "agent",

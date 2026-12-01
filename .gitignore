@@ -11,6 +11,7 @@ tasks/
 AGENTS.md
 imgs/
 docs/*.md
+!docs/桌面端云端打包说明.md
 
 # Environment and secrets
 .env
@@ -21,3 +22,8 @@ docs/*.md
 Thumbs.db
 .vscode/
 .idea/
+
+# Tauri build and staged runtime resources
+src-tauri/target/
+src-tauri/desktop-resources/
+src-tauri/gen/
