@@ -1,9 +1,10 @@
 import path from 'node:path';
+import { supportsCodexModelEffort } from './codex-models.js';
 
 /**
  * 统一抽象档位定义
  */
-export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
+export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 export const PERMISSION_LEVELS = ['ask', 'accept-edits', 'plan', 'auto'];
 
 /**
@@ -44,13 +45,10 @@ export const AGENT_PARAM_MAPPINGS = {
     defaultExecutable: 'codex',
     subcommand: ['exec'],
     model: (m) => ['-m', m],
-    effort: {
-      low: { mapped: false, reason: 'Codex CLI 未提供原生命令行 --effort 参数' },
-      medium: { mapped: false, reason: 'Codex CLI 未提供原生命令行 --effort 参数' },
-      high: { mapped: false, reason: 'Codex CLI 未提供原生命令行 --effort 参数' },
-      xhigh: { mapped: false, reason: 'Codex CLI 未提供原生命令行 --effort 参数' },
-      max: { mapped: false, reason: 'Codex CLI 未提供原生命令行 --effort 参数' }
-    },
+    effort: Object.fromEntries(EFFORT_LEVELS.map(level => [level, {
+      mapped: true,
+      args: ['-c', `model_reasoning_effort=${level}`]
+    }])),
     permission: {
       ask: { mapped: true, args: [], description: '标准受控执行' },
       'accept-edits': { mapped: true, args: ['-s', 'workspace-write'], description: '允许在当前工作区安全读写' },
@@ -161,7 +159,7 @@ export const AGENT_PARAM_MAPPINGS = {
 export function getAgentParamMapping(agentId) {
   if (!agentId || typeof agentId !== 'string') return null;
   const lower = agentId.trim().toLowerCase();
-  if (AGENT_PARAM_MAPPINGS[lower]) return AGENT_PARAM_MAPPINGS[lower];
+  if (Object.hasOwn(AGENT_PARAM_MAPPINGS, lower)) return AGENT_PARAM_MAPPINGS[lower];
 
   for (const mapping of Object.values(AGENT_PARAM_MAPPINGS)) {
     if (mapping.aliases && mapping.aliases.includes(lower)) {
@@ -169,6 +167,76 @@ export function getAgentParamMapping(agentId) {
     }
   }
   return null;
+}
+
+const KNOWN_AGENT_IDS = new Set(['antigravity', 'agy', 'codex', 'gemini', 'claude', 'deepseek', 'workbuddy']);
+
+export function normalizeAgentId(agentId) {
+  if (!agentId || typeof agentId !== 'string') return null;
+  const lower = agentId.trim().toLowerCase();
+  if (!lower) return null;
+  if (lower === 'agy') return 'antigravity';
+  return KNOWN_AGENT_IDS.has(lower) ? lower : agentId.trim();
+}
+
+export function agentIdToSource(agentId) {
+  const norm = normalizeAgentId(agentId);
+  if (!norm) return null;
+  if (norm === 'antigravity') return 'agy';
+  return norm.toLowerCase();
+}
+
+export function isAgentSource(source) {
+  return typeof source === 'string' && KNOWN_AGENT_IDS.has(source.trim().toLowerCase());
+}
+
+export function getCardAgentId(card) {
+  return normalizeAgentId(card?.agent) || (isAgentSource(card?.source) ? normalizeAgentId(card.source) : null);
+}
+
+export function getAgentCustomPath(settings, agentId) {
+  const paths = settings?.agentCustomPaths;
+  return paths?.[agentId] || (agentId === 'antigravity' ? paths?.agy : null) || null;
+}
+
+export function detectAgentFromCommand(command, customPaths = {}) {
+  if (typeof command !== 'string' || !command.trim()) return null;
+  const token = command.trim();
+  if (/[\\/]/.test(token) && !path.posix.isAbsolute(token) && !path.win32.isAbsolute(token)) return null;
+  const identity = (value) => process.platform === 'win32' ? path.win32.normalize(value).toLowerCase() : value;
+  for (const [id, configuredPath] of Object.entries(customPaths || {})) {
+    if (typeof configuredPath === 'string' && identity(configuredPath) === identity(token)
+      && getAgentParamMapping(id)) return normalizeAgentId(id);
+  }
+  const base = path.win32.basename(token).toLowerCase().replace(/\.(?:cmd|exe|ps1)$/, '');
+  for (const mapping of Object.values(AGENT_PARAM_MAPPINGS)) {
+    if (mapping.defaultExecutable && [mapping.defaultExecutable, mapping.id, ...mapping.aliases].includes(base)) return mapping.id;
+  }
+  return null;
+}
+
+export function sanitizeSettingsForAgent(agentId, settings = {}) {
+  const mapping = getAgentParamMapping(agentId);
+  let model = typeof settings.model === 'string' && settings.model.trim() ? settings.model.trim() : null;
+  let effort = typeof settings.effort === 'string' && settings.effort.trim() ? settings.effort.trim() : null;
+  let permission = typeof settings.permission === 'string' && settings.permission.trim() ? settings.permission.trim() : null;
+
+  if (mapping) {
+    if (effort && mapping.effort?.[effort]?.mapped !== true) {
+      effort = null;
+    }
+    if (mapping.id === 'codex' && !supportsCodexModelEffort(model, effort)) {
+      effort = null;
+    }
+    if (permission && mapping.permission?.[permission]?.mapped !== true) {
+      permission = null;
+    }
+    if (model && typeof mapping.model !== 'function') {
+      model = null;
+    }
+  }
+
+  return { model, effort, permission };
 }
 
 /**
@@ -299,37 +367,17 @@ export function buildCommand(agent, settings = {}, prompt = null) {
  * }}
  */
 export function resolveEffectiveSettings({ agentId = null, card = {}, overrides = {}, defaults = {} } = {}) {
-  // 1. 解析 Agent
-  let agentVal = null;
-  let agentSource = 'none';
-
-  if (overrides?.agent) {
-    agentVal = overrides.agent;
-    agentSource = 'override';
-  } else if (card?.agent) {
-    agentVal = card.agent;
-    agentSource = 'card';
-  } else if (card?.source && ['antigravity', 'agy', 'codex', 'gemini', 'claude'].includes(card.source)) {
-    agentVal = card.source === 'agy' ? 'antigravity' : card.source;
-    agentSource = 'card';
-  } else if (agentId) {
-    agentVal = agentId === 'agy' ? 'antigravity' : agentId;
-    agentSource = 'default';
-  } else {
-    agentVal = defaults?.defaultAgent || 'antigravity';
-    agentSource = 'default';
-  }
-
-  if (agentVal === 'agy') agentVal = 'antigravity';
-
-  // 2. 查找 Agent 默认配置
-  const agentDefs = defaults?.agentDefaults?.[agentVal] || {};
+  const overrideAgent = normalizeAgentId(overrides?.agent);
+  const cardAgent = getCardAgentId(card);
+  const agentVal = overrideAgent || cardAgent || normalizeAgentId(agentId) || normalizeAgentId(defaults?.defaultAgent) || 'antigravity';
+  const agentSource = overrideAgent ? 'override' : cardAgent ? 'card' : 'default';
+  const agentDefs = defaults?.agentDefaults?.[agentVal] || (agentVal === 'antigravity' ? defaults?.agentDefaults?.agy : null) || {};
 
   function resolveField(fieldName) {
     if (overrides && overrides[fieldName] !== undefined && overrides[fieldName] !== null && overrides[fieldName] !== '') {
       return { value: overrides[fieldName], source: 'override' };
     }
-    if (card && card[fieldName] !== undefined && card[fieldName] !== null && card[fieldName] !== '') {
+    if (card && (!overrideAgent || !cardAgent || overrideAgent === cardAgent) && card[fieldName] !== undefined && card[fieldName] !== null && card[fieldName] !== '') {
       return { value: card[fieldName], source: 'card' };
     }
     if (agentDefs && agentDefs[fieldName] !== undefined && agentDefs[fieldName] !== null && agentDefs[fieldName] !== '') {

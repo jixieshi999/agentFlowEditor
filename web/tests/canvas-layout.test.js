@@ -3,7 +3,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { wouldCreateCycle, computeHierarchicalLayers, mergeLayout } from '../lib/canvas-layout.js';
+import {
+  wouldCreateCycle,
+  computeHierarchicalLayers,
+  computeConnectedComponents,
+  computeSerpentineLayout,
+  computeFanOutLayout,
+  mergeLayout,
+  pruneLayoutPositions
+} from '../lib/canvas-layout.js';
 import { LayoutStore } from '../lib/layout-store.js';
 import { parseCard } from '../lib/card-parser.js';
 import { SettingsStore } from '../lib/settings-store.js';
@@ -393,6 +401,29 @@ describe('Canvas Layout HTTP Endpoints', () => {
     const getRes = await fetch(`${baseUrl}/api/layout`);
     const getData = await getRes.json();
     assert.deepEqual(getData.layout.order, ['http-task-2', 'http-task-1']);
+    assert.ok(Array.isArray(getData.clusters));
+    assert.ok(Array.isArray(getData.isolatedTasks));
+
+    // Verify PUT/GET with freeform positions and layoutMode
+    const posRes = await fetch(`${baseUrl}/api/layout`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-access-token': testPassword
+      },
+      body: JSON.stringify({
+        order: ['http-task-1', 'http-task-2'],
+        parents: { 'http-task-2': ['http-task-1'] },
+        positions: { 'http-task-1': { x: 40, y: 60 }, 'http-task-2': { x: 320, y: 60 } },
+        layoutMode: 'freeform'
+      })
+    });
+    assert.equal(posRes.status, 200);
+    const posData = await posRes.json();
+    assert.deepEqual(posData.positions, { 'http-task-1': { x: 40, y: 60 }, 'http-task-2': { x: 320, y: 60 } });
+    assert.equal(posData.layoutMode, 'freeform');
+    assert.equal(posData.clusters.length, 1);
+    assert.equal(posData.isolatedTasks.length, 0);
   });
 
   test('PUT /api/layout rejects cyclic dependencies with status 400', async () => {
@@ -434,5 +465,117 @@ describe('Canvas Layout HTTP Endpoints', () => {
       body: JSON.stringify({ order: ['http-task-1'] })
     });
     assert.equal(authRes.status, 200);
+  });
+});
+
+describe('Connected Components, Serpentine & Fan-Out Layouts', () => {
+  test('computeConnectedComponents separates connected chains from isolated tasks', () => {
+    const tasks = [
+      { id: 'iso-1' },
+      { id: 'A' },
+      { id: 'B' },
+      { id: 'C' },
+      { id: 'iso-2' },
+      { id: 'X' },
+      { id: 'Y' }
+    ];
+    const parentsMap = { B: ['A'], C: ['B'], Y: ['X'] };
+    const { clusters, isolatedTasks } = computeConnectedComponents(tasks, parentsMap, ['iso-1', 'A', 'B', 'C', 'iso-2', 'X', 'Y']);
+
+    assert.equal(clusters.length, 2);
+    assert.deepEqual(clusters[0].tasks.map(t => t.id), ['A', 'B', 'C']);
+    assert.equal(clusters[0].isLinear, true);
+    assert.deepEqual(clusters[1].tasks.map(t => t.id), ['X', 'Y']);
+    assert.deepEqual(isolatedTasks.map(t => t.id), ['iso-1', 'iso-2']);
+  });
+
+  test('computeSerpentineLayout wraps long chains in S-shape (LTR row 0, RTL row 1)', () => {
+    const tasks = ['T1', 'T2', 'T3', 'T4', 'T5', 'T6'].map(id => ({ id }));
+    const parentsMap = { T2: ['T1'], T3: ['T2'], T4: ['T3'], T5: ['T4'], T6: ['T5'] };
+    const layout = computeSerpentineLayout(tasks, parentsMap, {
+      columnsPerRow: 3,
+      cardWidth: 200,
+      cardHeight: 100,
+      gapX: 40,
+      gapY: 50
+    });
+
+    assert.equal(layout.bands, 2);
+    assert.equal(layout.nodes.length, 6);
+    const byId = Object.fromEntries(layout.nodes.map(n => [n.id, n]));
+
+    // Row 0 LTR: T1 (col 0) -> T2 (col 1) -> T3 (col 2)
+    assert.equal(byId.T1.dir, 'ltr');
+    assert.equal(byId.T1.colIndex, 0);
+    assert.equal(byId.T2.colIndex, 1);
+    assert.equal(byId.T3.colIndex, 2);
+    assert.equal(byId.T1.y, byId.T3.y);
+
+    // Row 1 RTL: T4 wraps directly below T3 at col 2, then T5 -> col 1, T6 -> col 0
+    assert.equal(byId.T4.dir, 'rtl');
+    assert.equal(byId.T4.colIndex, 2);
+    assert.equal(byId.T4.x, byId.T3.x);
+    assert.ok(byId.T4.y > byId.T3.y);
+    assert.equal(byId.T5.colIndex, 1);
+    assert.equal(byId.T6.colIndex, 0);
+    assert.equal(byId.T6.x, byId.T1.x);
+  });
+
+  test('computeSerpentineLayout stacks parallel branch nodes in same slot without vertical overlap', () => {
+    const tasks = ['A', 'B1', 'B2', 'C', 'D'].map(id => ({ id }));
+    const parentsMap = { B1: ['A'], B2: ['A'], C: ['B1', 'B2'], D: ['C'] };
+    const layout = computeSerpentineLayout(tasks, parentsMap, {
+      columnsPerRow: 3,
+      cardWidth: 200,
+      cardHeight: 100,
+      gapX: 40,
+      gapY: 50,
+      stackGap: 20
+    });
+    const byId = Object.fromEntries(layout.nodes.map(n => [n.id, n]));
+    assert.equal(byId.B1.x, byId.B2.x);
+    assert.ok(byId.B2.y >= byId.B1.y + 120);
+    // Row 1 (D) starts below the tallest stacked slot in row 0
+    assert.ok(byId.D.y >= byId.B2.y + 100 + 50);
+  });
+
+  test('computeFanOutLayout spreads children vertically and centers parent', () => {
+    const tasks = ['Root', 'C1', 'C2', 'C3'].map(id => ({ id }));
+    const parentsMap = { C1: ['Root'], C2: ['Root'], C3: ['Root'] };
+    const layout = computeFanOutLayout(tasks, parentsMap, {
+      cardWidth: 200,
+      cardHeight: 100,
+      gapX: 60,
+      gapY: 20
+    });
+    const byId = Object.fromEntries(layout.nodes.map(n => [n.id, n]));
+    assert.equal(byId.Root.x, 0);
+    assert.equal(byId.C1.x, 260);
+    assert.equal(byId.C1.x, byId.C2.x);
+    assert.equal(byId.Root.y, byId.C2.y);
+    assert.ok(byId.C1.y < byId.C2.y && byId.C2.y < byId.C3.y);
+  });
+
+  test('LayoutStore persists optional positions and layoutMode and prunes invalid entries', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'canvas-pos-test-'));
+    try {
+      const store = new LayoutStore();
+      const saved = store.save(tmpDir, {
+        order: ['A', 'B'],
+        parents: { B: ['A'] },
+        positions: { A: { x: 10.6, y: 20.2 }, BAD: { x: 'nan', y: 5 } },
+        layoutMode: 'freeform'
+      });
+      assert.deepEqual(saved.positions, { A: { x: 11, y: 20 } });
+      assert.equal(saved.layoutMode, 'freeform');
+      const loaded = store.load(tmpDir);
+      assert.deepEqual(loaded.positions, { A: { x: 11, y: 20 } });
+      assert.equal(loaded.layoutMode, 'freeform');
+
+      const pruned = pruneLayoutPositions([{ id: 'A' }], { A: { x: 11, y: 20 }, GHOST: { x: 99, y: 99 } });
+      assert.deepEqual(pruned, { A: { x: 11, y: 20 } });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

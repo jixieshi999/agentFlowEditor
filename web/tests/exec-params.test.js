@@ -19,7 +19,7 @@ import { createServer } from '../server.js';
 
 describe('Agent Param Mappings & buildCommand Unit Tests', () => {
   test('constants define unified effort and permission levels', () => {
-    assert.deepEqual(EFFORT_LEVELS, ['low', 'medium', 'high', 'xhigh', 'max']);
+    assert.deepEqual(EFFORT_LEVELS, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
     assert.deepEqual(PERMISSION_LEVELS, ['ask', 'accept-edits', 'plan', 'auto']);
   });
 
@@ -61,7 +61,7 @@ describe('Agent Param Mappings & buildCommand Unit Tests', () => {
     ]);
   });
 
-  test('codex: maps exec subcommand, model, permissions, and rejects unmapped effort tiers', () => {
+  test('codex: maps exec subcommand, model, permissions and effort via config overrides', () => {
     const codex = getAgentParamMapping('codex');
     assert.ok(codex);
     assert.deepEqual(codex.subcommand, ['exec']);
@@ -72,10 +72,9 @@ describe('Agent Param Mappings & buildCommand Unit Tests', () => {
     assert.deepEqual(codex.permission.auto.args, ['-s', 'workspace-write']);
     assert.equal(codex.permission.auto.danger, true);
 
-    // Effort is unmapped
-    for (const lvl of ['low', 'medium', 'high', 'xhigh', 'max']) {
-      assert.equal(codex.effort[lvl].mapped, false);
-      assert.ok(codex.effort[lvl].reason);
+    for (const level of ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']) {
+      assert.deepEqual(codex.effort[level], { mapped: true, args: ['-c', `model_reasoning_effort=${level}`] });
+      assert.deepEqual(buildCommand('codex', { effort: level }).args.slice(1, 3), ['-c', `model_reasoning_effort=${level}`]);
     }
 
     // buildCommand with valid permission
@@ -95,11 +94,7 @@ describe('Agent Param Mappings & buildCommand Unit Tests', () => {
       '测试任务'
     ]);
 
-    // buildCommand rejects unmapped effort tier
-    assert.throws(
-      () => buildCommand('codex', { effort: 'medium' }),
-      /未提供原生命令行 --effort 参数/
-    );
+    assert.throws(() => buildCommand('codex', { effort: 'unknown' }), /强度档位.*无效/);
   });
 
   test('gemini: maps approval modes, model, and rejects unmapped effort tiers', () => {
@@ -480,7 +475,7 @@ describe('Execution Parameters HTTP Endpoints Integration Tests', () => {
     assert.equal(res.status, 200);
     const data = await res.json();
     assert.equal(data.success, true);
-    assert.deepEqual(data.effortLevels, ['low', 'medium', 'high', 'xhigh', 'max']);
+    assert.deepEqual(data.effortLevels, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
     assert.deepEqual(data.permissionLevels, ['ask', 'accept-edits', 'plan', 'auto']);
 
     const agy = data.agents.find(a => a.id === 'antigravity');
@@ -558,14 +553,89 @@ describe('Execution Parameters HTTP Endpoints Integration Tests', () => {
     assert.equal(postData.resolved.model.source, 'override');
     assert.equal(postData.isAutoRisk, true);
 
-    // DELETE resets override
+    // DELETE removes the override and keeps the newly synchronized card model.
     const resetRes = await fetch(`${baseUrl}/api/tasks/task-http-01/exec-settings`, {
       method: 'DELETE',
       headers: { 'Cookie': cookie }
     });
     assert.equal(resetRes.status, 200);
     const resetData = await resetRes.json();
-    assert.equal(resetData.effectiveValues.model, 'claude-sonnet-4-6');
+    assert.equal(resetData.effectiveValues.model, 'gemini-3.8-flash-high');
     assert.equal(resetData.resolved.model.source, 'card');
+  });
+
+  test('POST /api/tasks/:id/exec-settings syncs card JSON, command.txt and maps Codex effort without retaining agy flags', async () => {
+    const switchCardPath = path.join(tmpDir, 'tasks', 'task-switch-01.json');
+    const switchCmdPath = path.join(tmpDir, 'tasks', 'task-switch-01.command.txt');
+    const customPrompt = '先读取 AGENT_TASK_INPUT 再执行任务单 tasks/task-switch-01.task.md';
+
+    fs.writeFileSync(switchCardPath, JSON.stringify({
+      schema: 1,
+      id: 'task-switch-01',
+      title: 'Agent 切换同步测试',
+      source: 'agy',
+      agent: 'antigravity',
+      effort: 'high',
+      feedbackDoc: 'tasks/task-switch-01.feedback.md',
+      doneMarker: 'DONE-task-switch-01',
+      autoTrigger: true,
+      parentIds: ['parent-01']
+    }, null, 2), 'utf8');
+
+    fs.writeFileSync(switchCmdPath, [
+      '【命令】',
+      `agy --print "${customPrompt}"`,
+      '',
+      '【前置条件】',
+      `- 工作目录: ${tmpDir}`,
+      '- 依赖前置任务: parent-01',
+      '- 自动触发模式: 开启（上游依赖任务全部完成时自动执行）',
+      '',
+      '【返回值】',
+      '待执行结束后补充',
+      ''
+    ].join('\n'), 'utf8');
+
+    await fetch(`${baseUrl}/api/refresh`, { method: 'POST' });
+    const cookie = await login();
+
+    const res = await fetch(`${baseUrl}/api/tasks/task-switch-01/exec-settings`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Cookie': cookie
+      },
+      body: JSON.stringify({
+        agent: 'codex',
+        model: 'gpt-6.2-sol',
+        effort: 'max',
+        permission: 'auto',
+        riskConfirmed: true
+      })
+    });
+
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.syncedCard, true);
+    assert.equal(data.syncedCommand, true);
+    assert.equal(data.effectiveValues.agent, 'codex');
+    assert.equal(data.effectiveValues.model, 'gpt-6.2-sol');
+    assert.equal(data.effectiveValues.effort, 'max');
+    assert.equal(data.preview.error, null);
+    assert.match(data.preview.commandLineText, /^codex exec -m gpt-6\.2-sol/);
+    assert.ok(!data.preview.commandLineText.includes('--effort'));
+    assert.ok(data.preview.args.includes('model_reasoning_effort=max'));
+
+    const updatedCard = JSON.parse(fs.readFileSync(switchCardPath, 'utf8'));
+    assert.equal(updatedCard.agent, 'codex');
+    assert.equal(updatedCard.source, 'codex');
+    assert.equal(updatedCard.effort, 'max');
+
+    const updatedCmd = fs.readFileSync(switchCmdPath, 'utf8');
+    assert.match(updatedCmd, /^【命令】\r?\ncodex exec -m gpt-6\.2-sol -c model_reasoning_effort=max -s workspace-write --skip-git-repo-check /);
+    assert.ok(updatedCmd.includes(customPrompt));
+    assert.ok(!updatedCmd.includes('agy --print'));
+    assert.ok(updatedCmd.includes('自动触发模式: 开启'));
+    assert.equal(data.task.source, 'codex');
   });
 });

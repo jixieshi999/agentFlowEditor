@@ -1,4 +1,5 @@
 import { SSEClient } from './sse-client.js';
+import { pickNativeDirectory } from './desktop-bridge.js';
 import { formatRelativeTime, formatDateTime, formatLocalDate, copyToClipboard, showToast, escapeHtml, debounce } from './utils.js';
 import { renderMarkdown } from './markdown.js';
 import { t, initLanguage, getLanguage, setLanguage, onLanguageChange, applyTranslations } from './i18n.js';
@@ -16,6 +17,8 @@ class AgentTaskBoardApp {
     this.snapshot = null;
     this.settings = null;
     this.activeTask = null;
+    this._drawerRequestId = 0;
+    this._execDetailVersion = 0;
     this.filterStatus = 'all';
     this.selectedStatuses = new Set();
     this.filterSource = 'all';
@@ -24,12 +27,14 @@ class AgentTaskBoardApp {
     this.filterDateStart = today;
     this.filterDateEnd = today;
     this.showArchived = false;
-    this.viewMode = localStorage.getItem('atb_view_mode') || 'grid';
+    const rawViewMode = localStorage.getItem('atb_view_mode');
+    this.viewMode = rawViewMode === 'table' ? 'table' : 'canvas';
     this.darkMode = localStorage.getItem('atb_dark_mode') === 'true';
     this.directories = [];
     this.currentDirectory = '';
     this.isSidebarOpen = false;
     this.selectedTaskIds = new Set();
+    this.selectedCanvasTaskIds = new Set();
     this.pendingLinkSource = null;
     this.chains = [];
     this.activeChainId = null;
@@ -37,7 +42,11 @@ class AgentTaskBoardApp {
     this.activeChatId = null;
     this.activeChatMeta = null;
     this.chatSessions = [];
-    this.chatDrawerOpen = false;
+    this.activeWorkspaceTab = this.loadSavedWorkspaceTab();
+    this._workspaceScrollPositions = { tasks: 0, chatMessages: 0, chatSidebar: 0 };
+    this._chatParamsLoaded = false;
+    this._chatHistoryLoaded = false;
+    this._needsTaskLayoutRefresh = false;
     this.selectedTags = new Set();
     this.tagFilterMode = 'and';
     this.allTags = [];
@@ -55,12 +64,9 @@ class AgentTaskBoardApp {
     this.initI18n();
     this.initTheme();
     this.syncDateFilterControls();
-    // Sync initial view switch buttons state to match current viewMode
-    document.querySelectorAll('.view-btn').forEach(b => {
-      b.classList.toggle('active', b.dataset.view === this.viewMode);
-    });
     this.initCanvas();
-    this.setupChatDrawer();
+    this.setupWorkspaceTabs();
+    this.setupChatPanel();
     this.initScheduleModal();
     this.bindEvents();
     this.setupPullToRefresh();
@@ -71,12 +77,17 @@ class AgentTaskBoardApp {
       (status) => this.handleConnectionStatus(status)
     );
 
-    // Initial load of settings, directories and tasks
+    // Initial load of settings, directories, tasks and chat state
     await this.loadSettings();
     await this.loadDirectories();
-    await this.loadChains();
-    await this.fetchTags();
-    await this.refreshTasks();
+    this.updateChatWorkdirBadge();
+    await Promise.all([
+      this.loadChains(),
+      this.fetchTags(),
+      this.refreshTasks(),
+      this.initChatParams(),
+      this.loadChatHistory()
+    ]);
   }
 
   initI18n() {
@@ -91,11 +102,29 @@ class AgentTaskBoardApp {
         this.renderTasks();
       }
       if (this.activeTask) {
-        const activeTab = document.querySelector('.drawer-tab.active')?.dataset.tab || 'overview';
+        const activeTab = document.querySelector('.drawer-tab.active')?.dataset.tab || 'feedback';
         this.renderDrawerContent(activeTab);
       }
       this.renderStatusFilterDropdown();
       this.renderSidebar();
+      if (!this.activeChatId) {
+        const chatTitle = document.getElementById('chat-current-title');
+        const chatMeta = document.getElementById('chat-meta-info');
+        if (chatTitle) chatTitle.textContent = _t('chat.newChatTitle');
+        if (chatMeta) chatMeta.textContent = _t('chat.unboundSession');
+      } else if (this.activeChatMeta) {
+        const chatTitle = document.getElementById('chat-current-title');
+        const chatMeta = document.getElementById('chat-meta-info');
+        if (chatTitle) chatTitle.textContent = this.activeChatMeta.title || (lang === 'en' ? 'Chat' : '对话');
+        if (chatMeta) {
+          chatMeta.textContent = lang === 'en'
+            ? `ID: ${this.activeChatMeta.id} | Updated ${formatDateTime(this.activeChatMeta.updatedAt)}`
+            : `ID: ${this.activeChatMeta.id} | 更新于 ${formatDateTime(this.activeChatMeta.updatedAt)}`;
+        }
+      }
+      this.renderChatHistory();
+      this.updateChatWorkdirBadge();
+      this.updateWorkspaceTabStatus();
       if (this._cachedAgentsList) {
         this.renderAgentsTable(this._cachedAgentsList);
       }
@@ -118,7 +147,13 @@ class AgentTaskBoardApp {
   }
 
   initTheme() {
-    document.body.setAttribute('data-theme', this.darkMode ? 'dark' : 'light');
+    const theme = this.darkMode ? 'dark' : 'light';
+    if (document.documentElement?.setAttribute) {
+      document.documentElement.setAttribute('data-theme', theme);
+    }
+    if (document.body?.setAttribute) {
+      document.body.setAttribute('data-theme', theme);
+    }
     const themeBtn = document.getElementById('btn-toggle-theme');
     if (themeBtn) {
       themeBtn.innerHTML = this.darkMode ? _t('btn.themeLight') : _t('btn.themeDark');
@@ -147,15 +182,34 @@ class AgentTaskBoardApp {
     }
   }
 
-    handleSnapshot(snapshot) {
+  handleSnapshot(snapshot) {
+    const prevDir = this.currentDirectory;
+    const sameDirectory = !prevDir || !snapshot.workDirectory || this.isPathMatch(prevDir, snapshot.workDirectory);
+    if (sameDirectory && Date.parse(snapshot.scannedAt) < Date.parse(this.snapshot?.scannedAt)) return;
     this.snapshot = snapshot;
-    if (this.activeTask?.task) {
-      const updated = snapshot.tasks?.find(task => task.id === this.activeTask.task.id);
-      if (updated) this.activeTask.task = updated;
+    if (sameDirectory && this.activeTask?.task) {
+      const prevTask = this.activeTask.task;
+      const updated = snapshot.tasks?.find(task => task.id === prevTask.id);
+      if (updated) {
+        this.activeTask.task = updated;
+        const drawerOpen = document.getElementById('task-drawer')?.classList?.contains('open');
+        const activeTab = document.querySelector('.drawer-tab.active')?.dataset?.tab;
+        const changed = updated.lastChangedAt !== prevTask.lastChangedAt
+          || updated.completedStages !== prevTask.completedStages
+          || updated.status !== prevTask.status
+          || updated.lastProgress !== prevTask.lastProgress;
+        if (drawerOpen && activeTab === 'feedback' && changed && typeof fetch === 'function') {
+          this.refreshOpenFeedbackDetail(updated.id);
+        }
+      }
     }
     if (snapshot?.workDirectory) {
       this.currentDirectory = snapshot.workDirectory;
       this.renderSidebar();
+      this.updateChatWorkdirBadge?.();
+      if (prevDir && !this.isPathMatch(prevDir, snapshot.workDirectory)) {
+        this.syncChatForDirectoryChange?.(prevDir);
+      }
     }
     this.render();
   }
@@ -383,9 +437,7 @@ class AgentTaskBoardApp {
     }
 
     try {
-      const res = await fetch('/api/directories/browse', { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || '调用文件夹选择器失败');
+      const data = await pickNativeDirectory();
 
       if (data.success && data.path) {
         this.applyDirectorySelection(data);
@@ -451,12 +503,20 @@ class AgentTaskBoardApp {
         return;
       }
 
+      const prevDir = this.currentDirectory;
       this.directories = data.directories || [];
       this.currentDirectory = data.current || trimmed;
+      if (this.settings) {
+        this.settings.workDirectory = this.currentDirectory;
+      }
       if (data.snapshot) {
         this.handleSnapshot(data.snapshot);
       }
-      await this.loadChains();
+      await Promise.all([
+        this.loadChains(),
+        this.fetchTags?.(),
+        this.syncChatForDirectoryChange(prevDir)
+      ]);
       this.cacheDirectoriesLocally();
       this.renderSidebar();
 
@@ -491,6 +551,7 @@ class AgentTaskBoardApp {
         return;
       }
 
+      const prevDir = this.currentDirectory;
       this.directories = data.directories || [];
       this.currentDirectory = data.current || dirPath;
       if (this.settings) {
@@ -499,7 +560,11 @@ class AgentTaskBoardApp {
       if (data.snapshot) {
         this.handleSnapshot(data.snapshot);
       }
-      await this.loadChains();
+      await Promise.all([
+        this.loadChains(),
+        this.fetchTags?.(),
+        this.syncChatForDirectoryChange(prevDir)
+      ]);
       this.cacheDirectoriesLocally();
       this.renderSidebar();
 
@@ -535,12 +600,22 @@ class AgentTaskBoardApp {
         return;
       }
 
+      const prevDir = this.currentDirectory;
       this.directories = data.directories || [];
       this.currentDirectory = data.current || (this.directories[0]?.path || '');
+      if (this.settings) {
+        this.settings.workDirectory = this.currentDirectory;
+      }
       if (data.snapshot) {
         this.handleSnapshot(data.snapshot);
       }
-      await this.loadChains();
+      await Promise.all([
+        this.loadChains(),
+        this.fetchTags?.(),
+        !this.isPathMatch(prevDir, this.currentDirectory)
+          ? this.syncChatForDirectoryChange(prevDir)
+          : Promise.resolve()
+      ]);
       this.cacheDirectoriesLocally();
       this.renderSidebar();
       showToast('已从列表移除工作目录');
@@ -586,6 +661,7 @@ class AgentTaskBoardApp {
     if (!this.snapshot) return;
 
     this.renderStats();
+    this.updateWorkspaceTabStatus?.();
     this.renderStatusFilterDropdown();
     this.updateSourceFilterOptions();
     this.renderTasks();
@@ -608,9 +684,14 @@ class AgentTaskBoardApp {
 
   toggleTaskSelection(taskId, selected) {
     if (!taskId) return;
-    if (selected) this.selectedTaskIds.add(taskId);
-    else this.selectedTaskIds.delete(taskId);
-    this.renderSelectionControls();
+    if (selected) {
+      this.selectedTaskIds.add(taskId);
+      this.selectedCanvasTaskIds?.add(taskId);
+    } else {
+      this.selectedTaskIds.delete(taskId);
+      this.selectedCanvasTaskIds?.delete(taskId);
+    }
+    this.updateCanvasSelectionUI();
   }
 
   toggleChainPanel(open = !this.chainPanelOpen) {
@@ -1096,34 +1177,22 @@ class AgentTaskBoardApp {
   }
 
   switchView(mode) {
-    const validModes = ['grid', 'table', 'canvas'];
-    this.viewMode = validModes.includes(mode) ? mode : 'grid';
+    this.viewMode = mode === 'table' ? 'table' : 'canvas';
     try {
       localStorage.setItem('atb_view_mode', this.viewMode);
     } catch {}
-    document.querySelectorAll('.view-btn').forEach(b => {
-      b.classList.toggle('active', b.dataset.view === this.viewMode);
-    });
     this.renderTasks();
   }
 
   renderTasks() {
     const list = this.getFilteredTasks();
-    const gridContainer = document.getElementById('tasks-grid');
-    const gridWrap = document.getElementById('tasks-grid-wrap');
     const tableContainer = document.getElementById('tasks-table-container');
     const tableBody = document.getElementById('tasks-table-body');
     const canvasContainer = document.getElementById('tasks-canvas-container');
+    const canvasViewport = document.getElementById('canvas-viewport');
     const emptyState = document.getElementById('empty-state');
 
-    // Keep view buttons active class synchronized
-    document.querySelectorAll('.view-btn').forEach(b => {
-      b.classList.toggle('active', b.dataset.view === this.viewMode);
-    });
-
     if (!list || list.length === 0) {
-      if (gridContainer) gridContainer.style.display = 'none';
-      if (gridWrap) gridWrap.style.display = 'none';
       if (tableContainer) tableContainer.style.display = 'none';
       if (canvasContainer) canvasContainer.style.display = 'none';
       if (emptyState) {
@@ -1136,8 +1205,8 @@ class AgentTaskBoardApp {
           `;
         } else {
           emptyState.innerHTML = `
-            <div class="empty-title">当前暂无匹配的任务</div>
-            <p class="form-hint">当前工作目录下暂无符合筛选条件的任务卡片。可通过左侧侧边栏切换其他工作目录或创建新卡片。</p>
+            <div class="empty-title">${escapeHtml(_t('empty.title'))}</div>
+            <p class="form-hint">${escapeHtml(_t('empty.hint'))}</p>
           `;
         }
       }
@@ -1145,35 +1214,140 @@ class AgentTaskBoardApp {
     }
 
     if (emptyState) emptyState.style.display = 'none';
+    if (canvasContainer) canvasContainer.style.display = 'flex';
 
-    if (this.viewMode === 'grid') {
-      if (gridContainer) {
-        if (gridWrap) gridWrap.style.display = 'block';
-        gridContainer.style.display = 'grid';
-        gridContainer.innerHTML = list.map(t => this.renderTaskCardHtml(t)).join('');
-        this.renderTaskLinks();
-      }
-      if (tableContainer) tableContainer.style.display = 'none';
-      if (canvasContainer) canvasContainer.style.display = 'none';
-    } else if (this.viewMode === 'canvas') {
-      if (gridContainer) gridContainer.style.display = 'none';
-      if (gridWrap) gridWrap.style.display = 'none';
-      if (tableContainer) tableContainer.style.display = 'none';
-      if (canvasContainer) {
-        canvasContainer.style.display = 'flex';
-        this.renderCanvasView(list);
-      }
-    } else {
-      if (gridContainer) gridContainer.style.display = 'none';
-      if (gridWrap) gridWrap.style.display = 'none';
-      if (canvasContainer) canvasContainer.style.display = 'none';
+    if (this.viewMode === 'table') {
+      if (canvasViewport) canvasViewport.style.display = 'none';
       if (tableContainer) {
         tableContainer.style.display = 'block';
         if (tableBody) {
           tableBody.innerHTML = list.map(t => this.renderTaskTableRowHtml(t)).join('');
         }
       }
+      this.syncCanvasToolbarUI();
+    } else {
+      if (tableContainer) tableContainer.style.display = 'none';
+      if (canvasViewport) canvasViewport.style.display = '';
+      if (this.activeWorkspaceTab && this.activeWorkspaceTab !== 'tasks') {
+        this._needsTaskLayoutRefresh = true;
+        this.syncCanvasToolbarUI();
+      } else {
+        this.renderCanvasView(list);
+      }
     }
+  }
+
+  getTaskFeedbackProgressData(t, isEn = _getLanguage() === 'en') {
+    const isInvalid = t.status === 'Invalid';
+    const isScheduled = Boolean(t.scheduledAt && Date.parse(t.scheduledAt) > Date.now());
+    const totalStages = Number(t.totalStages) > 0 ? Number(t.totalStages) : 0;
+    const completedStages = Math.max(0, Number(t.completedStages) || 0);
+
+    let percent = 0;
+    if (t.status === 'Completed') {
+      percent = 100;
+    } else if (totalStages > 0) {
+      percent = Math.max(0, Math.min(100, Math.round((completedStages / totalStages) * 100)));
+    }
+
+    let tone = 'waiting';
+    if (isInvalid || t.status === 'Blocked' || t.execution?.status === 'Failed') tone = 'blocked';
+    else if (t.status === 'Completed') tone = 'completed';
+    else if (t.status === 'Stale') tone = 'stale';
+    else if (t.status === 'TimedOut') tone = 'timeout';
+    else if (isScheduled) tone = 'scheduled';
+    else if (t.status === 'Running') tone = 'running';
+
+    const isIndeterminate = tone === 'running' && percent === 0;
+    const displayWidth = isIndeterminate ? 44 : percent;
+    const segmentCount = (totalStages >= 2 && totalStages <= 12) ? totalStages : 0;
+    const filledSegments = segmentCount > 0
+      ? (tone === 'completed' ? segmentCount : Math.min(segmentCount, completedStages))
+      : 0;
+
+    const previewLine = Array.isArray(t.previewLines)
+      ? [...t.previewLines].reverse().map(line => String(line || '').trim()).find(line => line && !/^#{1,6}\s*$/.test(line))
+      : '';
+    const cleanedPreview = previewLine ? previewLine.replace(/^#+\s*/, '').replace(/^[-*]\s+/, '').trim() : '';
+    const rawLastProgress = typeof t.lastProgress === 'string' ? t.lastProgress.trim() : '';
+    const cleanedLastProgress = rawLastProgress.replace(/^(?:PROGRESS|进度)\s*:\s*/i, '').trim();
+
+    let summaryText = '';
+    if (tone === 'blocked' && t.blockedReason) {
+      summaryText = t.blockedReason;
+    } else if (cleanedLastProgress) {
+      summaryText = cleanedLastProgress;
+    } else if (cleanedPreview) {
+      summaryText = cleanedPreview;
+    } else if (t.progress) {
+      summaryText = t.progress;
+    } else {
+      summaryText = isEn ? 'Waiting for feedback' : '等待回馈更新';
+    }
+
+    const stageText = totalStages > 0
+      ? `${completedStages}/${totalStages} · ${percent}%`
+      : completedStages > 0
+        ? (isEn ? `${completedStages} steps` : `${completedStages} 步`)
+        : tone === 'running'
+          ? (isEn ? 'LIVE' : '执行中')
+          : `${percent}%`;
+
+    const kickerText = isEn ? 'Feedback' : '回馈进度';
+    const tooltipParts = [
+      `${kickerText}: ${rawLastProgress || summaryText}`,
+      totalStages > 0 ? `${isEn ? 'Stages' : '阶段'}: ${completedStages}/${totalStages} (${percent}%)` : `${percent}%`,
+      t.feedbackDoc ? `${isEn ? 'Doc' : '文档'}: ${t.feedbackDoc}` : ''
+    ].filter(Boolean);
+
+    return {
+      isInvalid,
+      isScheduled,
+      totalStages,
+      completedStages,
+      percent,
+      displayWidth,
+      isIndeterminate,
+      tone,
+      segmentCount,
+      filledSegments,
+      kickerText,
+      summaryText,
+      stageText,
+      tooltipText: tooltipParts.join('\n')
+    };
+  }
+
+  renderTaskFeedbackFooterHtml(t, { variant = 'canvas', isEn = _getLanguage() === 'en' } = {}) {
+    const data = this.getTaskFeedbackProgressData(t, isEn);
+    const segmentsHtml = data.segmentCount > 1
+      ? `<div class="cool-progress-segments" aria-hidden="true">${Array.from({ length: data.segmentCount }, (_, idx) => (
+        `<span class="cool-progress-segment${idx < data.filledSegments ? ' is-done' : ''}"></span>`
+      )).join('')}</div>`
+      : '';
+    const zeroClass = data.displayWidth <= 0 ? ' is-zero' : '';
+    const indeterminateClass = data.isIndeterminate ? ' is-indeterminate' : '';
+    const showKicker = variant !== 'table';
+
+    return `
+      <div class="task-feedback-footer is-${variant} tone-${data.tone}" title="${escapeHtml(data.tooltipText)}">
+        <div class="feedback-progress-row">
+          <span class="feedback-progress-label">
+            <span class="feedback-pulse-dot" aria-hidden="true"></span>
+            ${showKicker ? `<span class="feedback-kicker">${escapeHtml(data.kickerText)}</span>` : ''}
+            <span class="feedback-summary-text">${escapeHtml(data.summaryText)}</span>
+          </span>
+          <span class="feedback-progress-metric">${escapeHtml(data.stageText)}</span>
+        </div>
+        <div class="cool-progress-track${indeterminateClass}${data.segmentCount > 1 ? ' is-segmented' : ''}" role="progressbar" aria-label="${escapeHtml(data.kickerText)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${data.percent}">
+          <div class="cool-progress-fill${zeroClass}" style="width: ${data.displayWidth}%">
+            <span class="cool-progress-shimmer" aria-hidden="true"></span>
+            <span class="cool-progress-glow" aria-hidden="true"></span>
+          </div>
+          ${segmentsHtml}
+        </div>
+      </div>
+    `;
   }
 
   renderTaskCardHtml(t) {
@@ -1183,18 +1357,6 @@ class AgentTaskBoardApp {
     const statusText = this.getTaskStatusLabel(t);
     const createdFormatted = formatDateTime(t.createdAt);
     const updatedFormatted = formatDateTime(t.lastChangedAt || t.createdAt);
-
-    let progressPercent = 0;
-    if (t.totalStages && t.totalStages > 0) {
-      progressPercent = Math.min(100, Math.round((t.completedStages / t.totalStages) * 100));
-    } else if (t.status === 'Completed') {
-      progressPercent = 100;
-    }
-
-    let progressFillClass = '';
-    if (t.status === 'Completed') progressFillClass = 'completed';
-    else if (t.status === 'Blocked') progressFillClass = 'blocked';
-    else if (t.status === 'Stale') progressFillClass = 'stale';
 
     const scheduledHtml = isScheduled
       ? `<div class="task-scheduled-box">
@@ -1238,21 +1400,11 @@ class AgentTaskBoardApp {
         <div class="task-title" title="${escapeHtml(t.title)}">${escapeHtml(t.title)}</div>
         ${this.renderTaskTagsHtml(t)}
 
-        ${!isInvalid ? `
-          <div class="task-progress-box">
-            <div class="progress-header">
-              <span>${escapeHtml(t.progress || (isEn ? 'Waiting' : '等待中'))}</span>
-              <span>${t.totalStages ? `${t.completedStages}/${t.totalStages}` : `${progressPercent}%`}</span>
-            </div>
-            <div class="progress-bar-track">
-              <div class="progress-bar-fill ${progressFillClass}" style="width: ${progressPercent}%"></div>
-            </div>
-          </div>
-        ` : `
+        ${isInvalid ? `
           <div class="task-blocked-box" style="background-color: rgba(239, 68, 68, 0.1); border-color: rgba(239, 68, 68, 0.2); color: #EF4444;">
             ${escapeHtml(t.message || (isEn ? 'Invalid card format' : '卡片格式错误'))}
           </div>
-        `}
+        ` : ''}
 
         ${scheduledHtml}
         ${blockedHtml}
@@ -1287,6 +1439,7 @@ class AgentTaskBoardApp {
             ` : ''}
           </div>
         </div>
+        ${!isInvalid ? this.renderTaskFeedbackFooterHtml(t, { variant: 'card', isEn }) : ''}
         <div class="task-port task-port-out" data-task-port="out" data-id="${escapeHtml(t.id)}" draggable="false" title="${isEn ? 'Out: Connect to downstream tasks' : '接出：从此任务连接到后续任务'}">${isEn ? '↧ Out' : '↧ 接出'}</div>
       </div>
     `;
@@ -1312,7 +1465,7 @@ class AgentTaskBoardApp {
         <td><div style="font-weight: 600;">${escapeHtml(t.title)}</div>${this.renderTaskTagsHtml(t)}</td>
         <td><span class="source-badge">${escapeHtml(t.source || 'other')}</span></td>
         <td><span class="status-badge ${statusClass}">${statusText}</span></td>
-        <td>${escapeHtml(t.progress || '-')}${executionHint}</td>
+        <td>${!isInvalid ? this.renderTaskFeedbackFooterHtml(t, { variant: 'table', isEn }) : escapeHtml(t.progress || '-')}${executionHint}</td>
         <td class="col-time-cell" title="${isEn ? 'Start Time' : '开始时间'}">${escapeHtml(createdFormatted)}</td>
         <td class="col-time-cell" title="${isEn ? 'Update Time' : '更新时间'}">${escapeHtml(updatedFormatted)}</td>
         <td>
@@ -1370,13 +1523,27 @@ class AgentTaskBoardApp {
 
   initCanvas() {
     let savedZoom = 1.0;
+    let savedMode = 'serpentine';
+    let savedCompact = false;
+    let savedIsolatedCollapsed = false;
     try {
       const z = parseFloat(localStorage.getItem('atb_canvas_zoom'));
       if (!isNaN(z) && z >= 0.25 && z <= 2.0) savedZoom = z;
+      const m = localStorage.getItem('atb_canvas_layout_mode');
+      if (['serpentine', 'fan', 'layered', 'freeform'].includes(m)) savedMode = m;
+      savedCompact = localStorage.getItem('atb_canvas_compact') === 'true';
+      savedIsolatedCollapsed = localStorage.getItem('atb_canvas_isolated_collapsed') === 'true';
     } catch {}
     this.canvasZoom = savedZoom;
-    this.canvasPan = { x: 30, y: 30 };
+    this.canvasPan = { x: 20, y: 20 };
     this.canvasLayout = null;
+    this.canvasLayoutMode = savedMode;
+    this.canvasCompact = savedCompact;
+    this.canvasIsolatedCollapsed = savedIsolatedCollapsed;
+    this.canvasPositions = {};
+    this.canvasPendingLinkFrom = null;
+    this._activeNodeDrag = null;
+    this._suppressNextCardClick = false;
     this.selectedCanvasTaskIds = new Set();
 
     this.setupCanvasControls();
@@ -1393,11 +1560,27 @@ class AgentTaskBoardApp {
     const deselectAllBtn = document.getElementById('btn-canvas-deselect-all');
     const saveTplBtn = document.getElementById('btn-canvas-save-template');
     const openTplBtn = document.getElementById('btn-canvas-open-templates');
+    const compactBtn = document.getElementById('btn-canvas-compact');
+    const autoArrangeBtn = document.getElementById('btn-canvas-auto-arrange');
+
+    document.querySelectorAll('.canvas-mode-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.layoutMode;
+        if (mode === 'table') {
+          this.switchView('table');
+        } else if (mode) {
+          this.setCanvasLayoutMode(mode);
+        }
+      });
+    });
+
+    if (compactBtn) compactBtn.onclick = () => this.toggleCanvasCompact();
+    if (autoArrangeBtn) autoArrangeBtn.onclick = () => this.autoArrangeFreeformCanvas();
 
     if (zoomInBtn) zoomInBtn.onclick = () => this.setCanvasZoom(this.canvasZoom + 0.15);
     if (zoomOutBtn) zoomOutBtn.onclick = () => this.setCanvasZoom(this.canvasZoom - 0.15);
     if (zoomResetBtn) zoomResetBtn.onclick = () => {
-      this.canvasPan = { x: 30, y: 30 };
+      this.canvasPan = { x: 20, y: 20 };
       this.setCanvasZoom(1.0);
     };
     if (fitBtn) fitBtn.onclick = () => this.fitCanvasToScreen();
@@ -1438,6 +1621,9 @@ class AgentTaskBoardApp {
 
       viewport.addEventListener('mousedown', (e) => {
         if (e.target.closest('.canvas-node-card') || e.target.closest('button')) return;
+        if (this.canvasPendingLinkFrom) {
+          this.setCanvasPendingLinkSource(null);
+        }
 
         startX = e.clientX;
         startY = e.clientY;
@@ -1461,6 +1647,35 @@ class AgentTaskBoardApp {
       });
 
       window.addEventListener('mousemove', (e) => {
+        if (this._activeNodeDrag) {
+          const drag = this._activeNodeDrag;
+          const zoom = this.canvasZoom || 1.0;
+          const dx = (e.clientX - drag.startX) / zoom;
+          const dy = (e.clientY - drag.startY) / zoom;
+          if (Math.abs(dx) > 3 || Math.abs(dy) > 3) drag.moved = true;
+          if (!drag.moved) return;
+          const nx = Math.max(0, Math.round(drag.origX + dx));
+          const ny = Math.max(0, Math.round(drag.origY + dy));
+          drag.currX = nx;
+          drag.currY = ny;
+          drag.el.style.left = `${nx}px`;
+          drag.el.style.top = `${ny}px`;
+          if (drag.boardEl) {
+            const needW = nx + drag.el.offsetWidth + 140;
+            const needH = ny + drag.el.offsetHeight + 140;
+            if (needW > drag.boardEl.offsetWidth) drag.boardEl.style.width = `${needW}px`;
+            if (needH > drag.boardEl.offsetHeight) drag.boardEl.style.height = `${needH}px`;
+          }
+          if (!drag.rafPending) {
+            drag.rafPending = true;
+            requestAnimationFrame(() => {
+              drag.rafPending = false;
+              this.renderCanvasEdges();
+            });
+          }
+          return;
+        }
+
         if (isPanning) {
           const dx = e.clientX - startX;
           const dy = e.clientY - startY;
@@ -1497,6 +1712,25 @@ class AgentTaskBoardApp {
       });
 
       window.addEventListener('mouseup', () => {
+        if (this._activeNodeDrag) {
+          const drag = this._activeNodeDrag;
+          this._activeNodeDrag = null;
+          drag.el.classList.remove('dragging');
+          if (drag.moved) {
+            this._suppressNextCardClick = true;
+            setTimeout(() => { this._suppressNextCardClick = false; }, 60);
+            this.canvasPositions = {
+              ...(this.canvasPositions || {}),
+              [drag.id]: { x: drag.currX, y: drag.currY }
+            };
+            this.saveCanvasLayout({
+              order: this.canvasLayout?.order || [],
+              parents: this.canvasLayout?.parentsMap || {},
+              positions: this.canvasPositions,
+              layoutMode: 'freeform'
+            }, { silentRender: true });
+          }
+        }
         if (isPanning) {
           isPanning = false;
           viewport.classList.remove('panning');
@@ -1511,13 +1745,114 @@ class AgentTaskBoardApp {
       });
 
       viewport.addEventListener('wheel', (e) => {
-        if (e.ctrlKey) {
-          e.preventDefault();
+        e.preventDefault();
+        if (e.ctrlKey || e.metaKey) {
+          const vpRect = viewport.getBoundingClientRect();
+          const mouseX = e.clientX - vpRect.left;
+          const mouseY = e.clientY - vpRect.top;
+          const oldZoom = this.canvasZoom || 1.0;
           const delta = e.deltaY < 0 ? 0.1 : -0.1;
-          this.setCanvasZoom(this.canvasZoom + delta);
+          const nextZoom = Math.max(0.25, Math.min(2.0, Math.round((oldZoom + delta) * 100) / 100));
+          if (nextZoom !== oldZoom) {
+            const worldX = (mouseX - this.canvasPan.x) / oldZoom;
+            const worldY = (mouseY - this.canvasPan.y) / oldZoom;
+            this.canvasPan.x = Math.round(mouseX - worldX * nextZoom);
+            this.canvasPan.y = Math.round(mouseY - worldY * nextZoom);
+            this.setCanvasZoom(nextZoom);
+          }
+        } else if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+          const panDelta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+          this.canvasPan.x -= Math.round(panDelta);
+          this.applyCanvasTransform();
+        } else {
+          this.canvasPan.y -= Math.round(e.deltaY);
+          this.applyCanvasTransform();
         }
       }, { passive: false });
+
+      window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && this.canvasPendingLinkFrom) {
+          this.setCanvasPendingLinkSource(null);
+        }
+      });
     }
+  }
+
+  syncCanvasToolbarUI() {
+    const isTable = this.viewMode === 'table';
+    const layoutMode = this.canvasLayoutMode || 'serpentine';
+    const activeKey = isTable ? 'table' : layoutMode;
+
+    document.querySelectorAll('.canvas-mode-btn').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.layoutMode === activeKey);
+    });
+
+    const canvasContainer = document.getElementById('tasks-canvas-container');
+    if (canvasContainer) canvasContainer.classList.toggle('is-table-mode', isTable);
+
+    const compactBtn = document.getElementById('btn-canvas-compact');
+    if (compactBtn) {
+      compactBtn.classList.toggle('active', Boolean(this.canvasCompact));
+      compactBtn.style.display = isTable ? 'none' : '';
+    }
+    const autoArrangeBtn = document.getElementById('btn-canvas-auto-arrange');
+    if (autoArrangeBtn) {
+      autoArrangeBtn.style.display = (!isTable && layoutMode === 'freeform') ? 'inline-block' : 'none';
+    }
+    const hintEl = document.getElementById('canvas-toolbar-hint');
+    if (hintEl) {
+      if (isTable) hintEl.textContent = _t('canvas.hintTable');
+      else hintEl.textContent = layoutMode === 'freeform' ? _t('canvas.hintFreeform') : _t('canvas.hint');
+    }
+  }
+
+  setCanvasLayoutMode(mode) {
+    if (mode === 'table') {
+      this.switchView('table');
+      return;
+    }
+    if (!['serpentine', 'fan', 'layered', 'freeform'].includes(mode)) return;
+    this.canvasLayoutMode = mode;
+    this.viewMode = 'canvas';
+    try {
+      localStorage.setItem('atb_canvas_layout_mode', mode);
+      localStorage.setItem('atb_view_mode', 'canvas');
+    } catch {}
+    this.canvasPan = { x: 20, y: 20 };
+    this.renderTasks();
+  }
+
+  toggleCanvasCompact() {
+    this.canvasCompact = !this.canvasCompact;
+    try {
+      localStorage.setItem('atb_canvas_compact', String(this.canvasCompact));
+    } catch {}
+    this.renderCanvasView(this.getFilteredTasks());
+  }
+
+  async autoArrangeFreeformCanvas() {
+    const tasks = this.getFilteredTasks();
+    const parentsMap = this.canvasLayout?.parentsMap || {};
+    const order = this.canvasLayout?.order || [];
+    const positions = this.computeDefaultFreeformPositions(tasks, parentsMap, order);
+    this.canvasPositions = positions;
+    this.canvasPan = { x: 20, y: 20 };
+    await this.saveCanvasLayout({
+      order,
+      parents: parentsMap,
+      positions,
+      layoutMode: 'freeform'
+    });
+  }
+
+  setCanvasPendingLinkSource(taskId) {
+    this.canvasPendingLinkFrom = taskId || null;
+    document.querySelectorAll('.canvas-node-card').forEach(card => {
+      card.classList.toggle('is-link-source', card.dataset.id === this.canvasPendingLinkFrom);
+    });
+    document.querySelectorAll('.canvas-port-btn').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.id === this.canvasPendingLinkFrom);
+    });
   }
 
   updateCanvasSelectionUI() {
@@ -1527,7 +1862,7 @@ class AgentTaskBoardApp {
 
     if (badge) {
       badge.style.display = count > 0 ? 'inline-block' : 'none';
-      badge.textContent = `已选 ${count} 项`;
+      badge.textContent = _t('canvas.selectedCount', { n: count });
     }
     if (saveBtn) {
       saveBtn.style.display = count > 0 ? 'inline-block' : 'none';
@@ -1543,6 +1878,11 @@ class AgentTaskBoardApp {
       node.classList.toggle('is-selected', isSel);
       const chk = node.querySelector('.canvas-task-select');
       if (chk) chk.checked = isSel;
+    });
+
+    document.querySelectorAll('#tasks-table-body .task-select').forEach(chk => {
+      const id = chk.dataset.id;
+      chk.checked = this.selectedTaskIds.has(id);
     });
 
     this.renderSelectionControls();
@@ -1573,21 +1913,52 @@ class AgentTaskBoardApp {
 
   fitCanvasToScreen() {
     const viewport = document.getElementById('canvas-viewport');
+    const stage = document.getElementById('canvas-stage');
     const nodesContainer = document.getElementById('canvas-nodes-container');
     if (!viewport || !nodesContainer) return;
 
     const vpWidth = viewport.clientWidth;
     const vpHeight = viewport.clientHeight;
-    const contentWidth = nodesContainer.scrollWidth + 80;
-    const contentHeight = nodesContainer.scrollHeight + 80;
+    const cards = Array.from(document.querySelectorAll('#canvas-nodes-container .canvas-node-card'));
+    let minX = 0;
+    let minY = 0;
+    let contentWidth = nodesContainer.scrollWidth + 60;
+    let contentHeight = nodesContainer.scrollHeight + 60;
+
+    if (cards.length > 0 && stage) {
+      const stageRect = stage.getBoundingClientRect();
+      const zoom = this.canvasZoom || 1.0;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      minX = Infinity;
+      minY = Infinity;
+      for (const card of cards) {
+        const r = card.getBoundingClientRect();
+        const x1 = (r.left - stageRect.left) / zoom;
+        const y1 = (r.top - stageRect.top) / zoom;
+        const x2 = x1 + r.width / zoom;
+        const y2 = y1 + r.height / zoom;
+        if (x1 < minX) minX = x1;
+        if (y1 < minY) minY = y1;
+        if (x2 > maxX) maxX = x2;
+        if (y2 > maxY) maxY = y2;
+      }
+      if (Number.isFinite(minX) && Number.isFinite(maxX)) {
+        contentWidth = Math.max(240, maxX - minX);
+        contentHeight = Math.max(160, maxY - minY);
+      }
+    }
 
     if (contentWidth <= 0 || contentHeight <= 0) return;
 
-    const scaleX = vpWidth / contentWidth;
-    const scaleY = vpHeight / contentHeight;
+    const pad = 48;
+    const scaleX = (vpWidth - pad) / contentWidth;
+    const scaleY = (vpHeight - pad) / contentHeight;
     const fitScale = Math.min(1.0, Math.max(0.25, Math.min(scaleX, scaleY)));
 
-    this.canvasPan = { x: 20, y: 20 };
+    const centeredX = Math.round((vpWidth - contentWidth * fitScale) / 2 - minX * fitScale);
+    const centeredY = Math.round((vpHeight - contentHeight * fitScale) / 2 - minY * fitScale);
+    this.canvasPan = { x: Math.max(16, centeredX), y: Math.max(16, centeredY) };
     this.setCanvasZoom(fitScale);
   }
 
@@ -1597,10 +1968,375 @@ class AgentTaskBoardApp {
       if (res.ok) {
         const data = await res.json();
         this.canvasLayout = data;
+        if (data.positions && typeof data.positions === 'object') {
+          this.canvasPositions = { ...data.positions };
+        }
         return data;
       }
     } catch {}
     return null;
+  }
+
+  computeCanvasGraphLayout(tasks = [], parentsMap = {}, customOrder = []) {
+    const validTaskMap = new Map();
+    for (const t of tasks) {
+      if (t?.id) validTaskMap.set(t.id, t);
+    }
+
+    const validParents = {};
+    const childrenMap = {};
+    for (const id of validTaskMap.keys()) {
+      validParents[id] = [];
+      childrenMap[id] = [];
+    }
+    for (const [cid, ps] of Object.entries(parentsMap || {})) {
+      if (!validTaskMap.has(cid) || !Array.isArray(ps)) continue;
+      const cleaned = Array.from(new Set(ps.filter(p => validTaskMap.has(p) && p !== cid)));
+      validParents[cid] = cleaned;
+      for (const p of cleaned) childrenMap[p].push(cid);
+    }
+
+    const orderIdx = new Map();
+    (customOrder || []).forEach((id, i) => {
+      if (!orderIdx.has(id)) orderIdx.set(id, i);
+    });
+    let nextIdx = orderIdx.size;
+    for (const id of validTaskMap.keys()) {
+      if (!orderIdx.has(id)) orderIdx.set(id, nextIdx++);
+    }
+
+    const computeLayersSubset = (subsetTasks) => {
+      const subsetSet = new Set(subsetTasks.map(t => t.id));
+      const layerOf = {};
+      const visiting = new Set();
+      const getL = (id) => {
+        if (id in layerOf) return layerOf[id];
+        if (visiting.has(id)) return 0;
+        visiting.add(id);
+        let maxP = -1;
+        for (const p of validParents[id] || []) {
+          if (subsetSet.has(p)) maxP = Math.max(maxP, getL(p));
+        }
+        const lv = maxP + 1;
+        layerOf[id] = lv;
+        visiting.delete(id);
+        return lv;
+      };
+      for (const t of subsetTasks) getL(t.id);
+      const buckets = new Map();
+      for (const t of subsetTasks) {
+        const l = layerOf[t.id] || 0;
+        if (!buckets.has(l)) buckets.set(l, []);
+        buckets.get(l).push(t);
+      }
+      const layers = Array.from(buckets.keys()).sort((a, b) => a - b).map(layerIndex => {
+        const list = buckets.get(layerIndex);
+        list.sort((a, b) => (orderIdx.get(a.id) ?? 999999) - (orderIdx.get(b.id) ?? 999999));
+        return { layerIndex, tasks: list };
+      });
+      return { layers, layerOf };
+    };
+
+    const sortedIds = Array.from(validTaskMap.keys()).sort((a, b) => (orderIdx.get(a) ?? 999999) - (orderIdx.get(b) ?? 999999));
+    const visited = new Set();
+    const isolatedTasks = [];
+    const clusters = [];
+
+    for (const startId of sortedIds) {
+      if (visited.has(startId)) continue;
+      if (validParents[startId].length === 0 && childrenMap[startId].length === 0) {
+        visited.add(startId);
+        isolatedTasks.push(validTaskMap.get(startId));
+        continue;
+      }
+      const compIds = [];
+      const queue = [startId];
+      visited.add(startId);
+      while (queue.length > 0) {
+        const curr = queue.shift();
+        compIds.push(curr);
+        const neighbors = [...validParents[curr], ...childrenMap[curr]]
+          .sort((a, b) => (orderIdx.get(a) ?? 999999) - (orderIdx.get(b) ?? 999999));
+        for (const n of neighbors) {
+          if (!visited.has(n)) {
+            visited.add(n);
+            queue.push(n);
+          }
+        }
+      }
+      const compTasks = compIds
+        .sort((a, b) => (orderIdx.get(a) ?? 999999) - (orderIdx.get(b) ?? 999999))
+        .map(id => validTaskMap.get(id));
+      const { layers } = computeLayersSubset(compTasks);
+      clusters.push({
+        id: `cluster-${clusters.length + 1}`,
+        tasks: layers.flatMap(l => l.tasks),
+        layers
+      });
+    }
+
+    const globalLayered = computeLayersSubset(sortedIds.map(id => validTaskMap.get(id)));
+    return {
+      clusters,
+      isolatedTasks,
+      layers: globalLayered.layers,
+      validParents,
+      childrenMap
+    };
+  }
+
+  computeSerpentineCoords(cluster, validParents, options = {}) {
+    const columnsPerRow = Math.max(1, Math.min(6, options.columnsPerRow || 4));
+    const cardWidth = options.cardWidth || 236;
+    const cardHeight = options.cardHeight || 114;
+    const gapX = options.gapX || 46;
+    const gapY = options.gapY || 46;
+    const stackGap = options.stackGap || 16;
+
+    const layers = cluster.layers || [];
+    const effectiveCols = Math.min(columnsPerRow, Math.max(1, layers.length));
+    const bandMaxHeight = new Map();
+    const placements = [];
+
+    layers.forEach((bucket, stepIndex) => {
+      const bandIndex = Math.floor(stepIndex / columnsPerRow);
+      const posInBand = stepIndex % columnsPerRow;
+      const dir = bandIndex % 2 === 1 ? 'rtl' : 'ltr';
+      const colIndex = dir === 'rtl' ? (effectiveCols - 1 - posInBand) : posInBand;
+      const slotH = bucket.tasks.length * cardHeight + Math.max(0, bucket.tasks.length - 1) * stackGap;
+      if (slotH > (bandMaxHeight.get(bandIndex) || 0)) {
+        bandMaxHeight.set(bandIndex, slotH);
+      }
+      placements.push({ stepIndex, bandIndex, colIndex, dir, tasks: bucket.tasks });
+    });
+
+    const bandY = new Map();
+    let curY = 0;
+    for (let b = 0; b < bandMaxHeight.size; b++) {
+      bandY.set(b, curY);
+      curY += (bandMaxHeight.get(b) || cardHeight) + gapY;
+    }
+
+    const nodes = [];
+    let maxW = 0;
+    let maxH = 0;
+    let stepCounter = 1;
+    for (const slot of placements) {
+      const bY = bandY.get(slot.bandIndex) ?? 0;
+      const bH = bandMaxHeight.get(slot.bandIndex) ?? cardHeight;
+      const slotH = slot.tasks.length * cardHeight + Math.max(0, slot.tasks.length - 1) * stackGap;
+      const startY = bY + Math.round((bH - slotH) / 2);
+      const x = slot.colIndex * (cardWidth + gapX);
+      slot.tasks.forEach((task, sIdx) => {
+        const y = startY + sIdx * (cardHeight + stackGap);
+        nodes.push({
+          task,
+          x,
+          y,
+          width: cardWidth,
+          height: cardHeight,
+          stepNumber: stepCounter++,
+          bandIndex: slot.bandIndex,
+          colIndex: slot.colIndex,
+          dir: slot.dir
+        });
+        maxW = Math.max(maxW, x + cardWidth);
+        maxH = Math.max(maxH, y + cardHeight);
+      });
+    }
+
+    return { nodes, width: maxW, height: maxH };
+  }
+
+  computeFanOutCoords(cluster, validParents, childrenMap, options = {}) {
+    const cardWidth = options.cardWidth || 236;
+    const cardHeight = options.cardHeight || 114;
+    const gapX = options.gapX || 62;
+    const gapY = options.gapY || 22;
+    const rowUnit = cardHeight + gapY;
+
+    const layers = (cluster.layers || []).map(l => ({ layerIndex: l.layerIndex, tasks: [...l.tasks] }));
+    const yCenter = new Map();
+
+    for (let li = 0; li < layers.length; li++) {
+      const layer = layers[li];
+      if (li > 0) {
+        layer.tasks.sort((a, b) => {
+          const pa = validParents[a.id] || [];
+          const pb = validParents[b.id] || [];
+          const avgA = pa.length ? pa.reduce((s, id) => s + (yCenter.get(id) ?? 0), 0) / pa.length : 999999;
+          const avgB = pb.length ? pb.reduce((s, id) => s + (yCenter.get(id) ?? 0), 0) / pb.length : 999999;
+          return avgA - avgB;
+        });
+      }
+      layer.tasks.forEach((t, idx) => {
+        const ps = validParents[t.id] || [];
+        const preferred = ps.length
+          ? ps.reduce((s, id) => s + (yCenter.get(id) ?? idx * rowUnit), 0) / ps.length
+          : idx * rowUnit;
+        yCenter.set(t.id, idx === 0 ? preferred : Math.max(preferred, yCenter.get(layer.tasks[idx - 1].id) + rowUnit));
+      });
+    }
+
+    const compSet = new Set(cluster.tasks.map(t => t.id));
+    for (let li = layers.length - 2; li >= 0; li--) {
+      const layer = layers[li];
+      layer.tasks.forEach(t => {
+        const cs = (childrenMap[t.id] || []).filter(cid => compSet.has(cid));
+        if (cs.length > 0) {
+          const ys = cs.map(cid => yCenter.get(cid)).filter(v => v !== undefined);
+          if (ys.length > 0) yCenter.set(t.id, (Math.min(...ys) + Math.max(...ys)) / 2);
+        }
+      });
+      for (let i = 1; i < layer.tasks.length; i++) {
+        const prev = layer.tasks[i - 1].id;
+        const curr = layer.tasks[i].id;
+        if (yCenter.get(curr) < yCenter.get(prev) + rowUnit) {
+          yCenter.set(curr, yCenter.get(prev) + rowUnit);
+        }
+      }
+    }
+
+    const vals = Array.from(yCenter.values());
+    const minY = vals.length ? Math.min(...vals) : 0;
+    const nodes = [];
+    let maxW = 0;
+    let maxH = 0;
+    let stepCounter = 1;
+    for (const layer of layers) {
+      const x = layer.layerIndex * (cardWidth + gapX);
+      for (const t of layer.tasks) {
+        const y = Math.round((yCenter.get(t.id) ?? 0) - minY);
+        nodes.push({
+          task: t,
+          x,
+          y,
+          width: cardWidth,
+          height: cardHeight,
+          stepNumber: stepCounter++,
+          dir: 'ltr'
+        });
+        maxW = Math.max(maxW, x + cardWidth);
+        maxH = Math.max(maxH, y + cardHeight);
+      }
+    }
+    return { nodes, width: maxW, height: maxH };
+  }
+
+  computeDefaultFreeformPositions(tasks = [], parentsMap = {}, customOrder = []) {
+    const graph = this.computeCanvasGraphLayout(tasks, parentsMap, customOrder);
+    const viewport = document.getElementById('canvas-viewport');
+    const cardWidth = this.canvasCompact ? 200 : 256;
+    const cardHeight = this.canvasCompact ? 76 : 168;
+    const gapX = this.canvasCompact ? 36 : 46;
+    const gapY = this.canvasCompact ? 34 : 46;
+    const vpW = Math.max(520, (viewport?.clientWidth || 1040) - 96);
+    const cols = Math.max(2, Math.min(5, Math.floor((vpW + gapX) / (cardWidth + gapX))));
+
+    const positions = {};
+    let cursorY = 16;
+    for (const cluster of graph.clusters) {
+      const layout = this.computeSerpentineCoords(cluster, graph.validParents, {
+        columnsPerRow: cols,
+        cardWidth,
+        cardHeight,
+        gapX,
+        gapY
+      });
+      for (const node of layout.nodes) {
+        positions[node.task.id] = { x: Math.round(node.x + 24), y: Math.round(node.y + cursorY) };
+      }
+      cursorY += layout.height + 54;
+    }
+
+    graph.isolatedTasks.forEach((t, idx) => {
+      const col = idx % cols;
+      const row = Math.floor(idx / cols);
+      positions[t.id] = {
+        x: Math.round(24 + col * (cardWidth + gapX)),
+        y: Math.round(cursorY + row * (cardHeight + 28))
+      };
+    });
+    return positions;
+  }
+
+  getConnectedSubgraphIds(startId, parentsMap = {}) {
+    const adj = {};
+    for (const [cid, ps] of Object.entries(parentsMap || {})) {
+      adj[cid] = adj[cid] || [];
+      for (const p of ps || []) {
+        adj[p] = adj[p] || [];
+        adj[cid].push(p);
+        adj[p].push(cid);
+      }
+    }
+    const result = new Set([startId]);
+    const queue = [startId];
+    while (queue.length > 0) {
+      const curr = queue.shift();
+      for (const n of adj[curr] || []) {
+        if (!result.has(n)) {
+          result.add(n);
+          queue.push(n);
+        }
+      }
+    }
+    return result;
+  }
+
+  renderCanvasNodeCardHtml(t, parentsMap, options = {}) {
+    const isScheduled = Boolean(t.scheduledAt && Date.parse(t.scheduledAt) > Date.now());
+    const statusClass = isScheduled ? 'status-scheduled' : `status-${t.status.toLowerCase()}`;
+    const statusText = this.getTaskStatusLabel(t);
+    const myParents = parentsMap[t.id] || [];
+    const isEn = _getLanguage() === 'en';
+    const isSelected = this.selectedCanvasTaskIds.has(t.id) || this.selectedTaskIds.has(t.id);
+    const isFreeform = this.canvasLayoutMode === 'freeform';
+    const isPendingSource = this.canvasPendingLinkFrom === t.id;
+    const stepBadge = options.stepNumber
+      ? `<span class="canvas-node-step-badge" title="${isEn ? 'Step order' : '链路步骤'}">#${options.stepNumber}</span>`
+      : '';
+
+    const dataAttrs = [
+      `data-id="${escapeHtml(t.id)}"`,
+      options.layerIdx !== undefined ? `data-layer="${options.layerIdx}"` : '',
+      options.bandIndex !== undefined ? `data-band="${options.bandIndex}"` : '',
+      options.colIndex !== undefined ? `data-col="${options.colIndex}"` : '',
+      options.dir ? `data-dir="${options.dir}"` : ''
+    ].filter(Boolean).join(' ');
+
+    const styleAttr = options.style ? ` style="${options.style}"` : '';
+
+    const parentSummaryText = myParents.length > 0
+      ? (isEn ? `🔗 Parent: ${myParents.join(', ')}` : `🔗 上级: ${myParents.join(', ')}`)
+      : (isEn ? 'Root' : '根任务');
+
+    return `
+      <div class="canvas-node-card ${isSelected ? 'is-selected' : ''} ${isPendingSource ? 'is-link-source' : ''}" draggable="${isFreeform ? 'false' : 'true'}" ${dataAttrs}${styleAttr}>
+        <div class="canvas-node-header">
+          <div style="display: flex; align-items: center; gap: 5px; overflow: hidden; max-width: 155px;">
+            <label class="task-select-wrap" title="${isEn ? 'Select task' : '选择此任务'}" onclick="event.stopPropagation();">
+              <input type="checkbox" class="task-select canvas-task-select" data-id="${escapeHtml(t.id)}" ${isSelected ? 'checked' : ''}>
+            </label>
+            ${stepBadge}
+            <span class="canvas-node-id" title="${escapeHtml(t.id)}">${escapeHtml(t.id)}</span>
+          </div>
+          <span class="status-badge ${statusClass}" style="font-size: 10px; padding: 1px 6px;">${statusText}</span>
+        </div>
+        <div class="canvas-node-title" title="${escapeHtml(t.title)}">${escapeHtml(t.title)}</div>
+        <div class="canvas-node-actions">
+          <span class="form-hint canvas-node-parent-hint" style="margin: 0; font-size: 11px;" title="${escapeHtml(parentSummaryText)}">
+            ${escapeHtml(parentSummaryText)}
+          </span>
+          <div class="canvas-node-action-btns">
+            <button type="button" class="btn btn-sm canvas-port-btn ${isPendingSource ? 'active' : ''}" data-id="${escapeHtml(t.id)}" title="${isEn ? 'Connect to another card' : '点击后选目标卡片建立连线'}">🔗</button>
+            ${myParents.length > 0 ? `<button type="button" class="btn btn-sm btn-unlink" data-id="${escapeHtml(t.id)}" style="padding: 1px 5px; font-size: 10.5px;" title="${isEn ? 'Unlink parents' : '解除所有上级'}">${isEn ? 'Unlink' : '断开'}</button>` : ''}
+            <button type="button" class="btn btn-sm btn-node-detail" data-id="${escapeHtml(t.id)}" style="padding: 1px 5px; font-size: 10.5px;">${isEn ? 'Details' : '详情'}</button>
+          </div>
+        </div>
+        ${this.renderTaskFeedbackFooterHtml(t, { variant: 'canvas', isEn })}
+      </div>
+    `;
   }
 
   async renderCanvasView(tasksList) {
@@ -1609,6 +2345,8 @@ class AgentTaskBoardApp {
 
     const layoutData = await this.loadCanvasLayout();
     const tasks = (tasksList !== undefined && tasksList !== null) ? tasksList : this.getFilteredTasks();
+    this.syncCanvasToolbarUI();
+
     if (!tasks || tasks.length === 0) {
       nodesContainer.innerHTML = '<div style="color: var(--text-muted); padding: 40px;">暂无匹配当前筛选条件的任务</div>';
       const svg = document.getElementById('canvas-svg-layer');
@@ -1616,132 +2354,326 @@ class AgentTaskBoardApp {
       return;
     }
 
-    const validTaskIds = new Set(tasks.map(t => t.id.toLowerCase()));
-    const rawLayers = layoutData?.layers || [{ layerIndex: 0, tasks }];
     const parentsMap = layoutData?.parentsMap || {};
-
-    // 联动筛选：过滤每一层中的任务卡片
-    const layers = rawLayers.map(layer => {
-      const layerTasks = (layer.tasks || []).filter(t => validTaskIds.has(t.id.toLowerCase()));
-      return {
-        layerIndex: layer.layerIndex,
-        tasks: layerTasks
-      };
-    }).filter(layer => layer.tasks.length > 0);
-
-    if (layers.length === 0) {
-      nodesContainer.innerHTML = '<div style="color: var(--text-muted); padding: 40px;">暂无匹配当前筛选条件的任务</div>';
-      const svg = document.getElementById('canvas-svg-layer');
-      if (svg) svg.innerHTML = '';
-      return;
-    }
+    const order = layoutData?.order || [];
 
     // Keep canvas selection in sync with global selectedTaskIds
     for (const id of this.selectedTaskIds) {
       this.selectedCanvasTaskIds.add(id);
     }
 
+    nodesContainer.classList.toggle('is-compact', Boolean(this.canvasCompact));
+
+    const mode = this.canvasLayoutMode || 'serpentine';
+    const isEn = _getLanguage() === 'en';
+    const viewport = document.getElementById('canvas-viewport');
+    const cardWidth = this.canvasCompact ? 200 : 256;
+    const cardHeight = this.canvasCompact ? 76 : 168;
+    const gapX = this.canvasCompact ? 36 : 46;
+    const gapY = this.canvasCompact ? 34 : 46;
+    const vpW = Math.max(460, (viewport?.clientWidth || 1040) - 110);
+    const autoCols = Math.max(2, Math.min(5, Math.floor((vpW + gapX) / (cardWidth + gapX))));
+
+    const graph = this.computeCanvasGraphLayout(tasks, parentsMap, order);
     let html = '';
-    for (const layer of layers) {
-      const layerIdx = layer.layerIndex;
-      const layerTasks = layer.tasks || [];
-      const title = layerIdx === 0 ? '第一层 (初始任务)' : `第 ${layerIdx + 1} 层级`;
 
-      html += `
-        <div class="canvas-layer-row" data-layer="${layerIdx}">
-          <div class="canvas-layer-header">
-            <span>${escapeHtml(title)}</span>
-            <span style="font-size: 11px; opacity: 0.7;">(${layerTasks.length})</span>
+    if (mode === 'layered') {
+      for (const layer of graph.layers) {
+        const layerIdx = layer.layerIndex;
+        const layerTasks = layer.tasks || [];
+        const title = layerIdx === 0
+          ? (isEn ? 'Layer 1 (Root Tasks)' : '第一层 (初始任务)')
+          : (isEn ? `Layer ${layerIdx + 1}` : `第 ${layerIdx + 1} 层级`);
+
+        html += `
+          <div class="canvas-layer-row" data-layer="${layerIdx}">
+            <div class="canvas-layer-header">
+              <span>${escapeHtml(title)}</span>
+              <span style="font-size: 11px; opacity: 0.7;">(${layerTasks.length})</span>
+            </div>
+            <div class="canvas-layer-tasks">
+              ${layerTasks.map(t => this.renderCanvasNodeCardHtml(t, parentsMap, { layerIdx })).join('')}
+            </div>
           </div>
-          <div class="canvas-layer-tasks">
-          ${layerTasks.map(t => {
-            const isScheduled = Boolean(t.scheduledAt && Date.parse(t.scheduledAt) > Date.now());
-            const statusClass = isScheduled ? 'status-scheduled' : `status-${t.status.toLowerCase()}`;
-            const statusText = this.getTaskStatusLabel(t);
-            const myParents = parentsMap[t.id] || [];
-
-            const isEn = _getLanguage() === 'en';
-            const isSelected = this.selectedCanvasTaskIds.has(t.id) || this.selectedTaskIds.has(t.id);
-            return `
-              <div class="canvas-node-card ${isSelected ? 'is-selected' : ''}" draggable="true" data-id="${escapeHtml(t.id)}" data-layer="${layerIdx}">
-                <div class="canvas-node-header">
-                  <div style="display: flex; align-items: center; gap: 6px; overflow: hidden; max-width: 155px;">
-                    <label class="task-select-wrap" title="${isEn ? 'Select task' : '选择此任务'}" onclick="event.stopPropagation();">
-                      <input type="checkbox" class="task-select canvas-task-select" data-id="${escapeHtml(t.id)}" ${isSelected ? 'checked' : ''}>
-                    </label>
-                    <span class="canvas-node-id" title="${escapeHtml(t.id)}">${escapeHtml(t.id)}</span>
-                  </div>
-                  <span class="status-badge ${statusClass}" style="font-size: 10px; padding: 1px 6px;">${statusText}</span>
-                </div>
-                <div class="canvas-node-title" title="${escapeHtml(t.title)}">${escapeHtml(t.title)}</div>
-                <div class="canvas-node-actions">
-                  <span class="form-hint" style="margin: 0; font-size: 11px;">
-                    ${myParents.length > 0 ? (isEn ? `🔗 Parent: ${escapeHtml(myParents.join(','))}` : `🔗 上级: ${escapeHtml(myParents.join(','))}`) : (isEn ? 'Root' : '根任务')}
-                  </span>
-                  <div style="display: flex; gap: 4px;">
-                    ${myParents.length > 0 ? `<button type="button" class="btn btn-sm btn-unlink" data-id="${escapeHtml(t.id)}" style="padding: 1px 5px; font-size: 10.5px;" title="${isEn ? 'Unlink parents' : '解除所有上级'}">${isEn ? 'Unlink' : '断开'}</button>` : ''}
-                    <button type="button" class="btn btn-sm btn-node-detail" data-id="${escapeHtml(t.id)}" style="padding: 1px 5px; font-size: 10.5px;">${isEn ? 'Details' : '详情'}</button>
-                  </div>
-                </div>
-              </div>
-            `;
+        `;
+      }
+    } else if (mode === 'freeform') {
+      const defaults = this.computeDefaultFreeformPositions(tasks, parentsMap, order);
+      const positions = {};
+      let maxRight = 800;
+      let maxBottom = 460;
+      for (const t of tasks) {
+        const pos = this.canvasPositions?.[t.id] || defaults[t.id] || { x: 24, y: 24 };
+        positions[t.id] = pos;
+        maxRight = Math.max(maxRight, pos.x + cardWidth + 140);
+        maxBottom = Math.max(maxBottom, pos.y + cardHeight + 140);
+      }
+      this.canvasPositions = { ...(this.canvasPositions || {}), ...positions };
+      html = `
+        <div class="canvas-freeform-board" style="width: ${maxRight}px; height: ${maxBottom}px;">
+          ${tasks.map(t => {
+            const p = positions[t.id];
+            return this.renderCanvasNodeCardHtml(t, parentsMap, {
+              style: `position: absolute; left: ${p.x}px; top: ${p.y}px; width: ${cardWidth}px;`
+            });
           }).join('')}
-          </div>
         </div>
       `;
+    } else {
+      // 'serpentine' (S形紧凑) or 'fan' (扇形分支)
+      if (graph.clusters.length > 0) {
+        for (let idx = 0; idx < graph.clusters.length; idx++) {
+          const cluster = graph.clusters[idx];
+          const computed = mode === 'fan'
+            ? this.computeFanOutCoords(cluster, graph.validParents, graph.childrenMap, {
+              cardWidth, cardHeight, gapX: gapX + 16, gapY: Math.max(20, Math.round(gapY * 0.5))
+            })
+            : this.computeSerpentineCoords(cluster, graph.validParents, {
+              columnsPerRow: autoCols, cardWidth, cardHeight, gapX, gapY
+            });
+          const clusterIds = cluster.tasks.map(t => t.id).join(',');
+          const headerTitle = isEn
+            ? `🔗 Chain #${idx + 1} · ${cluster.tasks.length} tasks`
+            : `🔗 已连接任务链 #${idx + 1} · ${cluster.tasks.length} 个任务`;
+
+          html += `
+            <div class="canvas-cluster-card">
+              <div class="canvas-cluster-header">
+                <span>${escapeHtml(headerTitle)}</span>
+                <button type="button" class="btn btn-sm btn-cluster-select" data-ids="${escapeHtml(clusterIds)}" style="padding: 1px 7px; font-size: 11px;">
+                  ${isEn ? 'Select Chain' : '选中整链'}
+                </button>
+              </div>
+              <div class="canvas-cluster-board" style="width: ${computed.width}px; height: ${computed.height}px;">
+                ${computed.nodes.map(node => this.renderCanvasNodeCardHtml(node.task, parentsMap, {
+                  stepNumber: node.stepNumber,
+                  bandIndex: node.bandIndex,
+                  colIndex: node.colIndex,
+                  dir: node.dir,
+                  style: `position: absolute; left: ${node.x}px; top: ${node.y}px; width: ${node.width}px;`
+                })).join('')}
+              </div>
+            </div>
+          `;
+        }
+      } else {
+        html += `<div class="form-hint" style="margin: 0;">${isEn ? 'No connected chains yet. Drag card A onto B or click 🔗 to link tasks.' : '当前暂无已连接链路：可将卡片 A 拖到 B 上，或点击卡片右下角 🔗 按钮建立连线。'}</div>`;
+      }
+
+      if (graph.isolatedTasks.length > 0) {
+        const hasClusters = graph.clusters.length > 0;
+        const collapsed = hasClusters && this.canvasIsolatedCollapsed;
+        html += `
+          <div class="canvas-isolated-section ${collapsed ? 'is-collapsed' : ''}">
+            <div class="canvas-isolated-header">
+              <span>${isEn ? `📦 Unlinked Cards (${graph.isolatedTasks.length})` : `📦 未连线卡片池 (${graph.isolatedTasks.length})`}</span>
+              ${hasClusters ? `
+                <button type="button" class="btn btn-sm btn-toggle-isolated" style="padding: 1px 8px; font-size: 11px;">
+                  ${collapsed ? (isEn ? 'Expand' : '展开') : (isEn ? 'Collapse' : '收起')}
+                </button>
+              ` : ''}
+            </div>
+            <div class="canvas-isolated-grid">
+              ${graph.isolatedTasks.map(t => this.renderCanvasNodeCardHtml(t, parentsMap)).join('')}
+            </div>
+          </div>
+        `;
+      }
     }
 
     nodesContainer.innerHTML = html;
+    this.syncCanvasRenderedBounds();
     this.applyCanvasTransform();
-
     this.bindCanvasNodeEvents();
 
     requestAnimationFrame(() => {
+      this.syncCanvasRenderedBounds();
       this.renderCanvasEdges();
     });
   }
 
+  syncCanvasRenderedBounds() {
+    document.querySelectorAll('#canvas-nodes-container .canvas-cluster-board').forEach(board => {
+      const cards = Array.from(board.querySelectorAll('.canvas-node-card'));
+      if (cards.length === 0) return;
+
+      // 若是 S 形多行（含 data-band），按真实渲染高度动态确保行间不重叠
+      const hasBands = cards.some(c => c.dataset?.band !== undefined);
+      if (hasBands) {
+        const bandCards = new Map();
+        for (const card of cards) {
+          const b = Number(card.dataset.band || 0);
+          if (!bandCards.has(b)) bandCards.set(b, []);
+          bandCards.get(b).push(card);
+        }
+        const sortedBands = Array.from(bandCards.keys()).sort((a, b) => a - b);
+        const minGap = this.canvasCompact ? 32 : 42;
+        let requiredBandTop = 0;
+        for (const b of sortedBands) {
+          const list = bandCards.get(b);
+          const currentMinTop = Math.min(...list.map(c => parseFloat(c.style.top) || 0));
+          const delta = Math.max(0, requiredBandTop - currentMinTop);
+          if (delta > 0) {
+            for (const c of list) {
+              c.style.top = `${Math.round((parseFloat(c.style.top) || 0) + delta)}px`;
+            }
+          }
+          const maxBandBottom = Math.max(...list.map(c => (parseFloat(c.style.top) || 0) + (c.offsetHeight || 0)));
+          requiredBandTop = maxBandBottom + minGap;
+        }
+      }
+
+      const maxBottom = Math.max(...cards.map(c => (parseFloat(c.style.top) || c.offsetTop || 0) + (c.offsetHeight || 0)));
+      const maxRight = Math.max(...cards.map(c => (parseFloat(c.style.left) || c.offsetLeft || 0) + (c.offsetWidth || 0)));
+      if (maxBottom > 0) board.style.height = `${Math.ceil(maxBottom)}px`;
+      if (maxRight > 0) board.style.width = `${Math.max(parseFloat(board.style.width) || 0, Math.ceil(maxRight))}px`;
+    });
+
+    const freeBoard = document.querySelector('#canvas-nodes-container .canvas-freeform-board');
+    if (freeBoard) {
+      const cards = Array.from(freeBoard.querySelectorAll('.canvas-node-card'));
+      if (cards.length > 0) {
+        const maxBottom = Math.max(...cards.map(c => (parseFloat(c.style.top) || 0) + (c.offsetHeight || 0))) + 100;
+        const maxRight = Math.max(...cards.map(c => (parseFloat(c.style.left) || 0) + (c.offsetWidth || 0))) + 100;
+        freeBoard.style.height = `${Math.max(parseFloat(freeBoard.style.height) || 0, Math.ceil(maxBottom))}px`;
+        freeBoard.style.width = `${Math.max(parseFloat(freeBoard.style.width) || 0, Math.ceil(maxRight))}px`;
+      }
+    }
+  }
+
   bindCanvasNodeEvents() {
     const nodes = document.querySelectorAll('.canvas-node-card');
+    const isFreeform = this.canvasLayoutMode === 'freeform';
     let draggedId = null;
 
     nodes.forEach(node => {
-      node.addEventListener('dragstart', (e) => {
-        draggedId = node.dataset.id;
-        node.classList.add('dragging');
-        e.dataTransfer.setData('text/plain', draggedId);
-        e.dataTransfer.effectAllowed = 'move';
+      if (isFreeform) {
+        node.addEventListener('mousedown', (e) => {
+          if (e.button !== 0) return;
+          if (e.target.closest('button') || e.target.closest('.task-select-wrap') || e.target.closest('input')) return;
+          e.stopPropagation();
+          const boardEl = node.closest('.canvas-freeform-board');
+          const origX = parseFloat(node.style.left) || 0;
+          const origY = parseFloat(node.style.top) || 0;
+          node.classList.add('dragging');
+          this._activeNodeDrag = {
+            id: node.dataset.id,
+            el: node,
+            boardEl,
+            startX: e.clientX,
+            startY: e.clientY,
+            origX,
+            origY,
+            currX: origX,
+            currY: origY,
+            moved: false,
+            rafPending: false
+          };
+        });
+      } else {
+        node.addEventListener('dragstart', (e) => {
+          draggedId = node.dataset.id;
+          node.classList.add('dragging');
+          e.dataTransfer.setData('text/plain', draggedId);
+          e.dataTransfer.effectAllowed = 'move';
+        });
+
+        node.addEventListener('dragend', () => {
+          node.classList.remove('dragging');
+          document.querySelectorAll('.canvas-node-card').forEach(n => n.classList.remove('drag-over'));
+        });
+
+        node.addEventListener('dragover', (e) => {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'move';
+          if (node.dataset.id !== draggedId) {
+            node.classList.add('drag-over');
+          }
+        });
+
+        node.addEventListener('dragleave', () => {
+          node.classList.remove('drag-over');
+        });
+
+        node.addEventListener('drop', async (e) => {
+          e.preventDefault();
+          node.classList.remove('drag-over');
+          const targetId = node.dataset.id;
+          if (!draggedId || draggedId === targetId) return;
+
+          // Alt/Shift 拖动用于排序；普通拖动将被拖动卡片设为目标卡片的下级。
+          if (e.altKey || e.shiftKey) {
+            await this.reorderCanvasTasks(draggedId, targetId);
+          } else {
+            await this.linkCanvasTasks(targetId, draggedId);
+          }
+        });
+      }
+
+      // 悬停卡片高亮所属连通链路
+      node.addEventListener('mouseenter', () => {
+        const parentsMap = this.canvasLayout?.parentsMap || {};
+        const group = this.getConnectedSubgraphIds(node.dataset.id, parentsMap);
+        if (group.size <= 1) return;
+        document.querySelectorAll('.canvas-node-card').forEach(n => {
+          const inGroup = group.has(n.dataset.id);
+          n.classList.toggle('is-chain-highlight', inGroup);
+          n.classList.toggle('is-chain-dimmed', !inGroup);
+        });
+        document.querySelectorAll('.canvas-edge-line').forEach(edge => {
+          const inGroup = group.has(edge.dataset.parent) && group.has(edge.dataset.child);
+          edge.classList.toggle('is-chain-highlight', inGroup);
+          edge.classList.toggle('is-chain-dimmed', !inGroup);
+        });
       });
 
-      node.addEventListener('dragend', () => {
-        node.classList.remove('dragging');
-        document.querySelectorAll('.canvas-node-card').forEach(n => n.classList.remove('drag-over'));
+      node.addEventListener('mouseleave', () => {
+        document.querySelectorAll('.canvas-node-card').forEach(n => {
+          n.classList.remove('is-chain-highlight', 'is-chain-dimmed');
+        });
+        document.querySelectorAll('.canvas-edge-line').forEach(edge => {
+          edge.classList.remove('is-chain-highlight', 'is-chain-dimmed');
+        });
       });
+    });
 
-      node.addEventListener('dragover', (e) => {
-        e.preventDefault();
-        e.dataTransfer.dropEffect = 'move';
-        if (node.dataset.id !== draggedId) {
-          node.classList.add('drag-over');
-        }
-      });
-
-      node.addEventListener('dragleave', () => {
-        node.classList.remove('drag-over');
-      });
-
-      node.addEventListener('drop', async (e) => {
-        e.preventDefault();
-        node.classList.remove('drag-over');
-        const targetId = node.dataset.id;
-        if (!draggedId || draggedId === targetId) return;
-
-        // Alt/Shift 拖动用于排序；普通拖动将被拖动卡片设为目标卡片的下级。
-        if (e.altKey || e.shiftKey) {
-          await this.reorderCanvasTasks(draggedId, targetId);
+    document.querySelectorAll('.canvas-port-btn').forEach(btn => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const taskId = btn.dataset.id;
+        if (!this.canvasPendingLinkFrom) {
+          this.setCanvasPendingLinkSource(taskId);
+          showToast(`已选中上级 "${taskId}"，请点击目标下级卡片或其 🔗 端口`);
+        } else if (this.canvasPendingLinkFrom === taskId) {
+          this.setCanvasPendingLinkSource(null);
         } else {
-          await this.linkCanvasTasks(targetId, draggedId);
+          const from = this.canvasPendingLinkFrom;
+          this.setCanvasPendingLinkSource(null);
+          await this.linkCanvasTasks(from, taskId);
         }
+      });
+    });
+
+    document.querySelectorAll('.btn-cluster-select').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const ids = (btn.dataset.ids || '').split(',').filter(Boolean);
+        ids.forEach(id => {
+          this.selectedCanvasTaskIds.add(id);
+          this.selectedTaskIds.add(id);
+        });
+        this.updateCanvasSelectionUI();
+      });
+    });
+
+    document.querySelectorAll('.btn-toggle-isolated').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.canvasIsolatedCollapsed = !this.canvasIsolatedCollapsed;
+        try {
+          localStorage.setItem('atb_canvas_isolated_collapsed', String(this.canvasIsolatedCollapsed));
+        } catch {}
+        this.renderCanvasView(this.getFilteredTasks());
       });
     });
 
@@ -1780,9 +2712,16 @@ class AgentTaskBoardApp {
     });
 
     nodes.forEach(node => {
-      node.addEventListener('click', (e) => {
+      node.addEventListener('click', async (e) => {
+        if (this._suppressNextCardClick) return;
         if (e.target.closest('button') || e.target.closest('.task-select-wrap') || e.target.closest('input')) return;
         const id = node.dataset.id;
+        if (this.canvasPendingLinkFrom && this.canvasPendingLinkFrom !== id) {
+          const from = this.canvasPendingLinkFrom;
+          this.setCanvasPendingLinkSource(null);
+          await this.linkCanvasTasks(from, id);
+          return;
+        }
         const nowSelected = !this.selectedCanvasTaskIds.has(id);
         if (nowSelected) {
           this.selectedCanvasTaskIds.add(id);
@@ -1801,6 +2740,17 @@ class AgentTaskBoardApp {
     });
   }
 
+  buildCanvasLayoutPayload(order, parents) {
+    const payload = { order, parents };
+    if (this.canvasPositions && Object.keys(this.canvasPositions).length > 0) {
+      payload.positions = this.canvasPositions;
+    }
+    if (this.canvasLayoutMode === 'freeform') {
+      payload.layoutMode = 'freeform';
+    }
+    return payload;
+  }
+
   async linkCanvasTasks(parentId, childId) {
     const parentsMap = { ...(this.canvasLayout?.parentsMap || {}) };
 
@@ -1816,11 +2766,7 @@ class AgentTaskBoardApp {
     }
     parentsMap[childId].push(parentId);
 
-    const payload = {
-      order: this.canvasLayout?.order || [],
-      parents: parentsMap
-    };
-
+    const payload = this.buildCanvasLayoutPayload(this.canvasLayout?.order || [], parentsMap);
     await this.saveCanvasLayout(payload);
   }
 
@@ -1834,11 +2780,7 @@ class AgentTaskBoardApp {
       parentsMap[childId] = [];
     }
 
-    const payload = {
-      order: this.canvasLayout?.order || [],
-      parents: parentsMap
-    };
-
+    const payload = this.buildCanvasLayoutPayload(this.canvasLayout?.order || [], parentsMap);
     await this.saveCanvasLayout(payload);
   }
 
@@ -1852,15 +2794,11 @@ class AgentTaskBoardApp {
       order.splice(tIdx, 0, sourceId);
     }
 
-    const payload = {
-      order,
-      parents: this.canvasLayout?.parentsMap || {}
-    };
-
+    const payload = this.buildCanvasLayoutPayload(order, this.canvasLayout?.parentsMap || {});
     await this.saveCanvasLayout(payload);
   }
 
-  async saveCanvasLayout(payload) {
+  async saveCanvasLayout(payload, options = {}) {
     try {
       const res = await fetch('/api/layout', {
         method: 'PUT',
@@ -1869,7 +2807,7 @@ class AgentTaskBoardApp {
       });
 
       if (res.status === 401 || res.status === 403) {
-        this.showAuthModal(() => this.saveCanvasLayout(payload));
+        this.showAuthModal(() => this.saveCanvasLayout(payload, options));
         return;
       }
 
@@ -1889,9 +2827,14 @@ class AgentTaskBoardApp {
       }
 
       this.canvasLayout = data;
-      showToast('编排布局已更新');
-      const tasks = this.getFilteredTasks();
-      await this.renderCanvasView(tasks);
+      if (data.positions && typeof data.positions === 'object') {
+        this.canvasPositions = { ...data.positions };
+      }
+      if (!options.silentRender) {
+        showToast('编排布局已更新');
+        const tasks = this.getFilteredTasks();
+        await this.renderCanvasView(tasks);
+      }
     } catch (err) {
       console.error('saveCanvasLayout 异常:', err);
       showToast('网络请求异常: ' + (err.message || ''));
@@ -1931,29 +2874,81 @@ class AgentTaskBoardApp {
     svg.innerHTML = '';
     if (defs) svg.appendChild(defs);
 
+    const zoom = this.canvasZoom || 1.0;
+    if (svg.style && stage.scrollWidth && stage.scrollHeight) {
+      svg.style.width = `${Math.max(stage.scrollWidth, stage.clientWidth || 0)}px`;
+      svg.style.height = `${Math.max(stage.scrollHeight, stage.clientHeight || 0)}px`;
+    }
+
     const parentsMap = this.canvasLayout?.parentsMap || {};
     const stageRect = stage.getBoundingClientRect();
-    const zoom = this.canvasZoom || 1.0;
+
+    const getBox = (rect) => {
+      const left = (rect.left - stageRect.left) / zoom;
+      const top = (rect.top - stageRect.top) / zoom;
+      const width = (rect.width ?? (rect.right - rect.left)) / zoom;
+      const height = (rect.height ?? (rect.bottom - rect.top)) / zoom;
+      return {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+        width,
+        height,
+        cx: left + width / 2,
+        cy: top + height / 2
+      };
+    };
 
     let pathHtml = '';
 
     for (const [childId, parentList] of Object.entries(parentsMap)) {
       const childEl = document.querySelector(`.canvas-node-card[data-id="${childId}"]`);
       if (!childEl) continue;
-      const childRect = childEl.getBoundingClientRect();
+      const c = getBox(childEl.getBoundingClientRect());
 
       for (const parentId of parentList) {
         const parentEl = document.querySelector(`.canvas-node-card[data-id="${parentId}"]`);
         if (!parentEl) continue;
-        const parentRect = parentEl.getBoundingClientRect();
+        const p = getBox(parentEl.getBoundingClientRect());
 
-        const x1 = (parentRect.left + parentRect.width / 2 - stageRect.left) / zoom;
-        const y1 = (parentRect.bottom - stageRect.top) / zoom;
-        const x2 = (childRect.left + childRect.width / 2 - stageRect.left) / zoom;
-        const y2 = (childRect.top - stageRect.top) / zoom;
+        const pBand = parentEl.dataset?.band;
+        const cBand = childEl.dataset?.band;
+        const pDir = parentEl.dataset?.dir;
+        const cDir = childEl.dataset?.dir;
 
-        const dy = Math.max(30, (y2 - y1) / 2);
-        const d = `M ${x1} ${y1} C ${x1} ${y1 + dy}, ${x2} ${y2 - dy}, ${x2} ${y2}`;
+        let d = '';
+        if (
+          pBand !== undefined &&
+          cBand !== undefined &&
+          Number(cBand) > Number(pBand) &&
+          pDir && cDir && pDir !== cDir &&
+          Math.abs(p.cx - c.cx) < Math.max(p.width, c.width) * 0.65
+        ) {
+          // S 形换行拐角：在外侧绘制 U 型折返平滑弧线，避免穿过卡片
+          const swing = 32;
+          if (pDir === 'ltr') {
+            d = `M ${p.right} ${p.cy} C ${p.right + swing} ${p.cy}, ${c.right + swing} ${c.cy}, ${c.right} ${c.cy}`;
+          } else {
+            d = `M ${p.left} ${p.cy} C ${p.left - swing} ${p.cy}, ${c.left - swing} ${c.cy}, ${c.left} ${c.cy}`;
+          }
+        } else if (c.left >= p.right + 12) {
+          // 从左向右水平连线
+          const dx = Math.max(24, (c.left - p.right) * 0.5);
+          d = `M ${p.right} ${p.cy} C ${p.right + dx} ${p.cy}, ${c.left - dx} ${c.cy}, ${c.left} ${c.cy}`;
+        } else if (p.left >= c.right + 12) {
+          // S 形偶数行从右向左反向水平连线
+          const dx = Math.max(24, (p.left - c.right) * 0.5);
+          d = `M ${p.left} ${p.cy} C ${p.left - dx} ${p.cy}, ${c.right + dx} ${c.cy}, ${c.right} ${c.cy}`;
+        } else if (c.bottom <= p.top - 12) {
+          // 自由画布中子卡片位于父卡片上方
+          const dy = Math.max(30, (p.top - c.bottom) / 2);
+          d = `M ${p.cx} ${p.top} C ${p.cx} ${p.top - dy}, ${c.cx} ${c.bottom + dy}, ${c.cx} ${c.bottom}`;
+        } else {
+          // 经典垂直向下连线（父底中 -> 子顶中）
+          const dy = Math.max(30, (c.top - p.bottom) / 2);
+          d = `M ${p.cx} ${p.bottom} C ${p.cx} ${p.bottom + dy}, ${c.cx} ${c.top - dy}, ${c.cx} ${c.top}`;
+        }
 
         pathHtml += `
           <path class="canvas-edge-line" d="${d}" data-parent="${escapeHtml(parentId)}" data-child="${escapeHtml(childId)}">
@@ -2447,9 +3442,200 @@ class AgentTaskBoardApp {
     }
   }
 
-  setupChatDrawer() {
-    const openBtn = document.getElementById('btn-open-chat');
-    const closeBtn = document.getElementById('chat-drawer-close-btn');
+  loadSavedWorkspaceTab() {
+    try {
+      const saved = typeof localStorage !== 'undefined'
+        ? (localStorage.getItem('afe_workspace_tab') || localStorage.getItem('atb_workspace_tab'))
+        : null;
+      return saved === 'chat' ? 'chat' : 'tasks';
+    } catch {
+      return 'tasks';
+    }
+  }
+
+  setupWorkspaceTabs() {
+    document.querySelectorAll('.workspace-tab-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset?.workspaceTab;
+        if (tab) this.switchWorkspaceTab(tab);
+      });
+    });
+    this.applyWorkspaceTabUI(this.activeWorkspaceTab);
+    this.updateWorkspaceTabStatus();
+  }
+
+  applyWorkspaceTabUI(tab) {
+    const targetTab = tab === 'chat' ? 'chat' : 'tasks';
+    const tasksPanel = document.getElementById('panel-tasks');
+    const chatPanel = document.getElementById('panel-chat');
+    const tasksBtn = document.getElementById('tab-workspace-tasks');
+    const chatBtn = document.getElementById('tab-workspace-chat');
+
+    if (tasksPanel) {
+      const active = targetTab === 'tasks';
+      tasksPanel.classList.toggle('active', active);
+      tasksPanel.style.display = active ? 'flex' : 'none';
+      tasksPanel.hidden = !active;
+    }
+    if (chatPanel) {
+      const active = targetTab === 'chat';
+      chatPanel.classList.toggle('active', active);
+      chatPanel.style.display = active ? 'flex' : 'none';
+      chatPanel.hidden = !active;
+    }
+    if (tasksBtn) {
+      const active = targetTab === 'tasks';
+      tasksBtn.classList.toggle('active', active);
+      tasksBtn.setAttribute('aria-selected', String(active));
+    }
+    if (chatBtn) {
+      const active = targetTab === 'chat';
+      chatBtn.classList.toggle('active', active);
+      chatBtn.setAttribute('aria-selected', String(active));
+    }
+  }
+
+  updateWorkspaceTabStatus() {
+    const tasksBadge = document.getElementById('tab-tasks-badge');
+    const chatStatus = document.getElementById('tab-chat-status');
+
+    if (tasksBadge) {
+      const tasks = (this.snapshot?.tasks || []).filter(t => !t.archived);
+      const runningCount = tasks.filter(t => t.status === 'Running').length;
+      const totalActive = tasks.length;
+      if (runningCount > 0) {
+        tasksBadge.textContent = String(runningCount);
+        tasksBadge.classList.add('is-running');
+        tasksBadge.style.display = 'inline-flex';
+        tasksBadge.title = _t('workspace.tasksRunningTitle', { n: runningCount });
+      } else if (totalActive > 0) {
+        tasksBadge.textContent = String(totalActive);
+        tasksBadge.classList.remove('is-running');
+        tasksBadge.style.display = 'inline-flex';
+        tasksBadge.title = _t('workspace.tasksActiveTitle', { n: totalActive });
+      } else {
+        tasksBadge.classList.remove('is-running');
+        tasksBadge.style.display = 'none';
+        tasksBadge.title = '';
+      }
+    }
+
+    if (chatStatus) {
+      const isSending = Boolean(this._chatSending);
+      chatStatus.textContent = _t('workspace.chatRunning');
+      chatStatus.style.display = isSending ? 'inline-flex' : 'none';
+    }
+  }
+
+  updateChatWorkdirBadge() {
+    const badge = document.getElementById('chat-workdir-badge');
+    if (!badge) return;
+    const dir = this.currentDirectory || this.settings?.workDirectory || '';
+    if (!dir) {
+      badge.textContent = _t('sidebar.noDirSelected');
+      badge.title = '';
+      return;
+    }
+    const match = this.directories?.find(d => this.isPathMatch(d.path, dir));
+    const label = match?.alias || dir.split(/[\\/]/).filter(Boolean).pop() || dir;
+    badge.textContent = `📁 ${label}`;
+    badge.title = `${_t('chat.workdirLabel')}: ${dir}`;
+  }
+
+  async syncChatForDirectoryChange(prevDir = '') {
+    this.updateChatWorkdirBadge();
+    const dirChanged = !prevDir || !this.isPathMatch(prevDir, this.currentDirectory);
+    if (dirChanged) {
+      if (this._chatSending) {
+        this.activeChatId = null;
+        this.activeChatMeta = null;
+      } else {
+        this.activeChatId = null;
+        this.activeChatMeta = null;
+        this.resetNewChat();
+      }
+      this.chatSessions = [];
+      if (this._workspaceScrollPositions) {
+        this._workspaceScrollPositions.chatMessages = 0;
+        this._workspaceScrollPositions.chatSidebar = 0;
+      }
+    }
+    await this.loadChatHistory();
+  }
+
+  async switchWorkspaceTab(tab, options = {}) {
+    const targetTab = tab === 'chat' ? 'chat' : 'tasks';
+    const prevTab = this.activeWorkspaceTab;
+    const { persist = true, loadChat = true, chatId = null } = options;
+
+    if (prevTab !== targetTab && this._workspaceScrollPositions) {
+      if (prevTab === 'tasks') {
+        const tasksPanel = document.getElementById('panel-tasks');
+        if (tasksPanel) this._workspaceScrollPositions.tasks = tasksPanel.scrollTop || 0;
+      } else if (prevTab === 'chat') {
+        const msgContainer = document.getElementById('chat-messages-container');
+        const sidebarScroll = typeof document.querySelector === 'function'
+          ? document.querySelector('.chat-sidebar-scroll')
+          : null;
+        if (msgContainer) this._workspaceScrollPositions.chatMessages = msgContainer.scrollTop || 0;
+        if (sidebarScroll) this._workspaceScrollPositions.chatSidebar = sidebarScroll.scrollTop || 0;
+      }
+    }
+
+    this.activeWorkspaceTab = targetTab;
+    if (persist) {
+      try {
+        localStorage?.setItem?.('afe_workspace_tab', targetTab);
+      } catch {}
+    }
+
+    this.applyWorkspaceTabUI(targetTab);
+    this.updateWorkspaceTabStatus();
+
+    if (targetTab === 'tasks') {
+      const tasksPanel = document.getElementById('panel-tasks');
+      if (this._needsTaskLayoutRefresh && this.snapshot) {
+        this._needsTaskLayoutRefresh = false;
+        this.renderTasks();
+      } else if (this.viewMode !== 'table') {
+        this.applyCanvasTransform?.();
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => this.renderCanvasEdges?.());
+        } else {
+          this.renderCanvasEdges?.();
+        }
+      }
+      if (tasksPanel && prevTab !== 'tasks' && this._workspaceScrollPositions) {
+        tasksPanel.scrollTop = this._workspaceScrollPositions.tasks || 0;
+      }
+      return;
+    }
+
+    this.updateChatWorkdirBadge();
+    if (loadChat) {
+      const pendingInit = [];
+      if (!this._chatParamsLoaded) pendingInit.push(this.initChatParams());
+      if (!this._chatHistoryLoaded || chatId) pendingInit.push(this.loadChatHistory());
+      if (pendingInit.length) await Promise.all(pendingInit);
+    }
+
+    if (chatId) {
+      await this.loadChatSession(chatId);
+    } else if (prevTab !== 'chat' && this._workspaceScrollPositions) {
+      const msgContainer = document.getElementById('chat-messages-container');
+      const sidebarScroll = typeof document.querySelector === 'function'
+        ? document.querySelector('.chat-sidebar-scroll')
+        : null;
+      if (msgContainer && this._workspaceScrollPositions.chatMessages) {
+        msgContainer.scrollTop = this._workspaceScrollPositions.chatMessages;
+      }
+      if (sidebarScroll && this._workspaceScrollPositions.chatSidebar) {
+        sidebarScroll.scrollTop = this._workspaceScrollPositions.chatSidebar;
+      }
+    }
+  }
+
+  setupChatPanel() {
     const newBtn = document.getElementById('btn-chat-new');
     const histBtn = document.getElementById('btn-chat-history');
     const sendBtn = document.getElementById('btn-chat-send');
@@ -2458,8 +3644,6 @@ class AgentTaskBoardApp {
     const agentSelect = document.getElementById('chat-param-agent');
     const permSelect = document.getElementById('chat-param-permission');
 
-    if (openBtn) openBtn.onclick = () => this.toggleChatDrawer();
-    if (closeBtn) closeBtn.onclick = () => this.closeChatDrawer();
     if (newBtn) newBtn.onclick = () => this.resetNewChat();
     if (histBtn) histBtn.onclick = () => this.loadChatHistory();
     if (sendBtn) sendBtn.onclick = () => this.sendChatMessage();
@@ -2477,6 +3661,8 @@ class AgentTaskBoardApp {
     if (agentSelect) {
       agentSelect.onchange = () => this.updateChatModelOptions();
     }
+    const modelSelect = document.getElementById('chat-param-model');
+    if (modelSelect) modelSelect.onchange = () => this.syncChatEffortSelect();
 
     if (permSelect) {
       permSelect.onchange = () => {
@@ -2487,43 +3673,6 @@ class AgentTaskBoardApp {
         }
       };
     }
-
-  }
-
-  async toggleChatDrawer() {
-    if (this.chatDrawerOpen) {
-      this.closeChatDrawer();
-    } else {
-      await this.openChatDrawer();
-    }
-  }
-
-  async openChatDrawer(targetChatId = null) {
-    const drawer = document.getElementById('chat-drawer');
-    const backdrop = document.getElementById('drawer-backdrop');
-
-    const taskDrawer = document.getElementById('task-drawer');
-    if (taskDrawer) taskDrawer.classList.remove('open');
-
-    if (drawer) drawer.classList.add('open');
-    if (backdrop) backdrop.classList.add('open');
-    this.chatDrawerOpen = true;
-
-    await Promise.all([this.initChatParams(), this.loadChatHistory()]);
-
-    if (targetChatId) {
-      await this.loadChatSession(targetChatId);
-    } else if (!this.activeChatId) {
-      this.resetNewChat();
-    }
-  }
-
-  closeChatDrawer() {
-    const drawer = document.getElementById('chat-drawer');
-    const backdrop = document.getElementById('drawer-backdrop');
-    if (drawer) drawer.classList.remove('open');
-    if (backdrop) backdrop.classList.remove('open');
-    this.chatDrawerOpen = false;
   }
 
   async initChatParams() {
@@ -2558,7 +3707,42 @@ class AgentTaskBoardApp {
         agentSelect.value = preferred.id;
       }
       await this.updateChatModelOptions();
+      this._chatParamsLoaded = true;
     } catch {}
+  }
+
+  async fetchAgentModels(agentId) {
+    const response = await fetch(`/api/agents/${encodeURIComponent(agentId)}/models`);
+    if (!response.ok) throw new Error('无法获取模型列表');
+    const { models } = await response.json();
+    const list = Array.isArray(models) ? models : [];
+    if (agentId === 'codex') this._codexModels = list;
+    return list;
+  }
+
+  supportsEffort(agentId, modelId, effort, mapping) {
+    if (!effort) return true;
+    if (effort === 'ultra' && agentId !== 'codex') return false;
+    if (mapping && mapping[effort]?.mapped !== true) return false;
+    if (agentId !== 'codex') return true;
+    const model = this._codexModels?.find(item => item.id === modelId);
+    return !model?.supportedReasoningEfforts || model.supportedReasoningEfforts.includes(effort);
+  }
+
+  syncEffortSelect(select, agentId, modelId, mapping) {
+    if (!select) return;
+    for (const option of select.options || []) {
+      option.hidden = option.value === 'ultra' && agentId !== 'codex';
+      option.disabled = !this.supportsEffort(agentId, modelId, option.value, mapping);
+    }
+    if (!this.supportsEffort(agentId, modelId, select.value, mapping)) select.value = '';
+  }
+
+  syncChatEffortSelect() {
+    const agentId = document.getElementById('chat-param-agent')?.value;
+    const modelId = document.getElementById('chat-param-model')?.value;
+    const mapping = this._chatAgents?.find(agent => agent.id === agentId)?.mappings?.effort;
+    this.syncEffortSelect(document.getElementById('chat-param-effort'), agentId, modelId, mapping);
   }
 
   async updateChatModelOptions() {
@@ -2567,22 +3751,21 @@ class AgentTaskBoardApp {
     if (!agentSelect || !modelSelect) return;
 
     const agentId = agentSelect.value;
-    const mappings = this._chatAgents?.find(agent => agent.id === agentId)?.mappings;
-    for (const [field, selectId] of [['effort', 'chat-param-effort'], ['permission', 'chat-param-permission']]) {
-      const select = document.getElementById(selectId);
-      if (!select || !mappings?.[field]) continue;
-      for (const option of select.options) option.disabled = Boolean(option.value) && mappings[field][option.value]?.mapped !== true;
-      if (select.selectedOptions[0]?.disabled) select.value = '';
+    const permissions = this._chatAgents?.find(agent => agent.id === agentId)?.mappings?.permission;
+    const permissionSelect = document.getElementById('chat-param-permission');
+    if (permissionSelect && permissions) {
+      for (const option of permissionSelect.options) option.disabled = Boolean(option.value) && permissions[option.value]?.mapped !== true;
+      if (permissionSelect.selectedOptions[0]?.disabled) permissionSelect.value = '';
     }
     const isEn = _getLanguage() === 'en';
     modelSelect.innerHTML = `<option value="">${isEn ? 'Default Model' : '默认模型'}</option>`;
+    this.syncChatEffortSelect();
 
     if (!agentId) return;
 
     try {
-      const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}/models`);
-      const data = await res.json();
-      const models = data.models || [];
+      const models = await this.fetchAgentModels(agentId);
+      if (agentSelect.value !== agentId) return;
       for (const m of models) {
         const id = typeof m === 'string' ? m : m.id;
         const name = typeof m === 'string' ? m : (m.label || m.name || m.id);
@@ -2658,6 +3841,7 @@ class AgentTaskBoardApp {
       await this.updateChatModelOptions();
       const modelSelect = document.getElementById('chat-param-model');
       if (modelSelect && data.meta.model) modelSelect.value = data.meta.model;
+      this.syncChatEffortSelect();
       this.renderChatHistory();
       this.renderChatMessages(data.messages || []);
     } catch {
@@ -2715,7 +3899,7 @@ class AgentTaskBoardApp {
       content: inputContent?.value?.trim(),
       agent: document.getElementById('chat-param-agent')?.value || 'antigravity',
       model: document.getElementById('chat-param-model')?.value || undefined,
-      effort: document.getElementById('chat-param-effort')?.value || undefined,
+      effort: document.getElementById('chat-param-effort')?.value || null,
       permission: document.getElementById('chat-param-permission')?.value || undefined,
       generateCard: document.getElementById('check-chat-gen-card')?.checked === true,
       chatId: this.activeChatId
@@ -2736,6 +3920,7 @@ class AgentTaskBoardApp {
       if (container) container.scrollTop = container.scrollHeight;
     };
     this._chatSending = true;
+    this.updateWorkspaceTabStatus?.();
     if (sendBtn) sendBtn.disabled = true;
     const controller = new AbortController();
     this.chatRequestController = controller;
@@ -2838,6 +4023,7 @@ class AgentTaskBoardApp {
     } finally {
       clearTimeout(timer);
       this._chatSending = false;
+      this.updateWorkspaceTabStatus?.();
       if (this.chatRequestController === controller) this.chatRequestController = null;
       if (statusInd) statusInd.textContent = tr('chat.statusReady', isEn ? 'Ready' : '就绪');
       if (stopBtn) stopBtn.style.display = 'none';
@@ -2884,6 +4070,7 @@ class AgentTaskBoardApp {
         || a.id.localeCompare(b.id));
 
       if (loading) loading.style.display = 'none';
+      this._chatHistoryLoaded = true;
       if (this.chatSessions.length === 0) {
         if (empty) empty.style.display = 'block';
       }
@@ -2999,21 +4186,25 @@ class AgentTaskBoardApp {
   }
 
   async openTaskDetail(taskId) {
+    const requestId = ++this._drawerRequestId;
     try {
+      if (this._execSettingsMutation?.taskId === taskId) await this._execSettingsMutation.request.catch(() => null);
+      if (requestId !== this._drawerRequestId) return;
       const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`);
+      if (requestId !== this._drawerRequestId) return;
       if (!res.ok) {
         showToast('无法读取任务详情');
         return;
       }
       const data = await res.json();
+      if (requestId !== this._drawerRequestId) return;
       this.activeTask = data;
 
       document.getElementById('drawer-task-id').textContent = data.task.id;
       document.getElementById('drawer-task-title').textContent = data.task.title;
 
-      // Switch to overview tab by default
-      this.switchDrawerTab('overview');
-      this.renderDrawerContent('overview');
+      // Switch to feedback tab by default
+      this.switchDrawerTab('feedback');
 
       const drawer = document.getElementById('task-drawer');
       const backdrop = document.getElementById('drawer-backdrop');
@@ -3026,7 +4217,29 @@ class AgentTaskBoardApp {
     }
   }
 
+  async refreshOpenFeedbackDetail(taskId) {
+    if (!taskId || this._execSettingsMutation?.taskId === taskId) return;
+    const requestId = this._drawerRequestId;
+    const version = this._execDetailVersion;
+    if (this._feedbackDetailRequest?.requestId === requestId) return;
+    const pending = { taskId, requestId };
+    this._feedbackDetailRequest = pending;
+    try {
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (requestId !== this._drawerRequestId || version !== this._execDetailVersion || this.activeTask?.task?.id !== taskId) return;
+      this.activeTask = data;
+      if (document.querySelector('.drawer-tab.active')?.dataset?.tab === 'feedback') this.renderDrawerContent('feedback');
+    } catch {
+      // Feedback will refresh again with the next snapshot.
+    } finally {
+      if (this._feedbackDetailRequest === pending) this._feedbackDetailRequest = null;
+    }
+  }
+
   closeTaskDetail() {
+    this._drawerRequestId++;
     const drawer = document.getElementById('task-drawer');
     const backdrop = document.getElementById('drawer-backdrop');
     if (drawer && backdrop) {
@@ -3153,10 +4366,22 @@ class AgentTaskBoardApp {
     } else if (tabName === 'feedback') {
       const isEn = _getLanguage() === 'en';
       const content = this.activeTask.feedbackDocContent;
+      const isScheduled = Boolean(t.scheduledAt && Date.parse(t.scheduledAt) > Date.now());
+      const statusText = this.getTaskStatusLabel(t);
+      const statusClass = isScheduled ? 'status-scheduled' : `status-${t.status.toLowerCase()}`;
+      const feedbackBannerHtml = `
+        <div class="drawer-feedback-summary">
+          <div class="drawer-feedback-summary-head">
+            <span class="status-badge ${statusClass}">${statusText}</span>
+            <code class="drawer-feedback-doc-path" title="${escapeHtml(t.feedbackDoc || '-')}">${escapeHtml(t.feedbackDoc || '-')}</code>
+          </div>
+          ${this.renderTaskFeedbackFooterHtml(t, { variant: 'drawer', isEn })}
+        </div>
+      `;
       if (!content) {
-        container.innerHTML = `<div class="empty-state"><div class="empty-title">${isEn ? 'Feedback doc not yet generated' : '反馈文档尚未生成或不存在'}</div><p class="form-hint">${isEn ? 'Feedback content will be displayed here once Agent starts execution.' : '当 Agent 开始执行并创建反馈文档后，内容将实时展示在此。'}</p></div>`;
+        container.innerHTML = `${feedbackBannerHtml}<div class="empty-state"><div class="empty-title">${isEn ? 'Feedback doc not yet generated' : '反馈文档尚未生成或不存在'}</div><p class="form-hint">${isEn ? 'Feedback content will be displayed here once Agent starts execution.' : '当 Agent 开始执行并创建反馈文档后，内容将实时展示在此。'}</p></div>`;
       } else {
-        container.innerHTML = `<div class="markdown-body">${renderMarkdown(content)}</div>`;
+        container.innerHTML = `${feedbackBannerHtml}<div class="markdown-body">${renderMarkdown(content)}</div>`;
       }
     } else if (tabName === 'taskdoc') {
       const content = this.activeTask.taskDocContent;
@@ -3250,8 +4475,8 @@ class AgentTaskBoardApp {
     container.querySelectorAll('.btn-open-task-chat').forEach(btn => {
       btn.onclick = () => {
         const cId = btn.dataset.chatId;
-        this.closeDrawer();
-        this.openChatDrawer(cId);
+        this.closeTaskDetail();
+        return this.switchWorkspaceTab('chat', { chatId: cId });
       };
     });
   }
@@ -3299,16 +4524,19 @@ class AgentTaskBoardApp {
       return `<span class="status-badge" style="background: rgba(107, 114, 128, 0.15); color: #6b7280; border: 1px solid rgba(107, 114, 128, 0.3); font-size: 11px; padding: 1px 6px;">${isEn ? 'Unset' : '未设置'}</span>`;
     };
 
-    const curAgent = overrides.agent || resolved.agent.value || 'antigravity';
-    const curModel = overrides.model !== undefined && overrides.model !== null ? overrides.model : (resolved.model.value || '');
-    const curEffort = overrides.effort !== undefined && overrides.effort !== null ? overrides.effort : (resolved.effort.value || '');
-    const curPerm = overrides.permission !== undefined && overrides.permission !== null ? overrides.permission : (resolved.permission.value || '');
+    const curAgent = resolved.agent.value || 'antigravity';
+    const explicit = field => resolved[field].source === 'default' ? '' : (resolved[field].value || '');
+    const curModel = explicit('model');
+    const curEffort = explicit('effort');
+    const curPerm = explicit('permission');
+    const defaultOption = isEn ? 'Use Agent default' : '使用目标 Agent 默认值';
+    const noPreset = isEn ? 'No readable command.txt' : '暂无可读取的 command.txt';
     const proxy = exec.proxy || { enabled: Boolean(this.settings?.proxyEnabled), httpProxy: this.settings?.httpProxy || '' };
 
     container.innerHTML = `
       <div class="form-group" style="margin-bottom: 14px;">
         <div style="font-weight: 600; font-size: 14px; margin-bottom: 4px;">当前生效执行设置</div>
-        <div class="form-hint" style="margin-bottom: 10px;">生效优先级：界面单次覆盖 > 卡片配置 > Agent 默认值。修改仅存入 <code>.state/task-exec-settings.json</code>，卡片保持只读。</div>
+        <div class="form-hint" style="margin-bottom: 10px;">${isEn ? 'Saving updates the card and command preset. Blank fields use the selected Agent defaults.' : '保存会同步卡片与预置命令。留空的参数使用目标 Agent 默认值。'}</div>
 
         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; font-size: 12.5px;">
           <div style="padding: 6px 10px; background: var(--bg-muted); border-radius: 4px; display: flex; justify-content: space-between; align-items: center;">
@@ -3369,19 +4597,20 @@ class AgentTaskBoardApp {
           <div class="form-group">
             <label class="form-label" for="task-exec-effort-select">推理强度 (Effort)</label>
             <select id="task-exec-effort-select" class="form-input">
-              <option value="">(不覆盖 / 沿用)</option>
+              <option value="">${defaultOption}</option>
               <option value="low" ${curEffort === 'low' ? 'selected' : ''}>low</option>
               <option value="medium" ${curEffort === 'medium' ? 'selected' : ''}>medium</option>
               <option value="high" ${curEffort === 'high' ? 'selected' : ''}>high</option>
               <option value="xhigh" ${curEffort === 'xhigh' ? 'selected' : ''}>xhigh</option>
               <option value="max" ${curEffort === 'max' ? 'selected' : ''}>max</option>
+              <option value="ultra" ${curEffort === 'ultra' ? 'selected' : ''}>Ultra</option>
             </select>
           </div>
 
           <div class="form-group">
             <label class="form-label" for="task-exec-perm-select">执行权限 (Permission)</label>
             <select id="task-exec-perm-select" class="form-input">
-              <option value="">(不覆盖 / 沿用)</option>
+              <option value="">${defaultOption}</option>
               <option value="ask" ${curPerm === 'ask' ? 'selected' : ''}>ask (每步询问)</option>
               <option value="accept-edits" ${curPerm === 'accept-edits' ? 'selected' : ''}>accept-edits (自动批准编辑)</option>
               <option value="plan" ${curPerm === 'plan' ? 'selected' : ''}>plan (只读规划)</option>
@@ -3390,7 +4619,7 @@ class AgentTaskBoardApp {
           </div>
         </div>
 
-        <div id="task-exec-risk-banner" style="display: ${curPerm === 'auto' ? 'block' : 'none'}; padding: 10px 12px; background: rgba(239, 68, 68, 0.08); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: var(--radius-sm); margin-bottom: 12px;">
+        <div id="task-exec-risk-banner" style="display: ${resolved.permission.value === 'auto' ? 'block' : 'none'}; padding: 10px 12px; background: rgba(239, 68, 68, 0.08); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: var(--radius-sm); margin-bottom: 12px;">
           <div style="color: #dc2626; font-weight: 600; font-size: 13px; margin-bottom: 4px;">⚠️ 高危风险提示</div>
           <div class="form-hint" style="color: #b91c1c; margin-bottom: 8px;">auto 权限将自动跳过所有工具安全确认，直接对系统执行修改。必须确认已知晓风险方可保存。</div>
           <label class="form-checkbox-row" style="color: #b91c1c; font-weight: 600;">
@@ -3399,8 +4628,8 @@ class AgentTaskBoardApp {
         </div>
 
         <div style="display: flex; gap: 8px;">
-          <button type="button" id="btn-save-task-exec" class="btn btn-primary" style="flex: 1;">💾 保存单次执行设置</button>
-          <button type="button" id="btn-reset-task-exec" class="btn" style="flex: 1;">🔄 重置覆盖 (恢复卡片/默认)</button>
+          <button type="button" id="btn-save-task-exec" class="btn btn-primary" style="flex: 1;">💾 ${isEn ? 'Save execution settings' : '保存单次执行设置'}</button>
+          <button type="button" id="btn-reset-task-exec" class="btn" style="flex: 1;">🔄 ${isEn ? 'Clear override (keep synced card)' : '清除覆盖（保留已同步卡片）'}</button>
         </div>
       </div>
 
@@ -3427,7 +4656,7 @@ class AgentTaskBoardApp {
             <button type="button" id="btn-copy-task-cmd-file" class="btn btn-sm">📋 复制</button>
           </div>
         </div>
-        <pre id="task-exec-file-cmd-box" class="command-pre" style="max-height: 140px; overflow-y: auto; font-size: 11.5px;"><code id="task-exec-file-cmd-code">正在读取 command.txt...</code></pre>
+        <pre id="task-exec-file-cmd-box" class="command-pre" style="max-height: 140px; overflow-y: auto; font-size: 11.5px;"><code id="task-exec-file-cmd-code">${escapeHtml(this.activeTask.presetCommandLine || noPreset)}</code></pre>
       </div>
     `;
 
@@ -3444,23 +4673,49 @@ class AgentTaskBoardApp {
     const resetBtn = document.getElementById('btn-reset-task-exec');
     const fetchModelsBtn = document.getElementById('btn-task-exec-fetch-models');
 
-    const updatePreviewAndRisk = () => {
-      const selectedAgent = agentSel?.value || curAgent;
-      const isDifferentAgent = selectedAgent !== curAgent;
-      const selectedPerm = permSel?.value !== '' ? permSel?.value : (isDifferentAgent ? '' : (resolved.permission.value || ''));
-      const selectedEffort = effortSel?.value !== '' ? effortSel?.value : (isDifferentAgent ? '' : (resolved.effort.value || ''));
-      const selectedModel = modelInp?.value !== '' ? modelInp?.value : (isDifferentAgent ? '' : (resolved.model.value || ''));
+    const syncExecControlsForAgent = (agentId) => {
+      const agentDef = agents.find(a => a.id === agentId || (agentId === 'agy' && a.id === 'antigravity'));
+      const effortMap = agentDef?.mappings?.effort || null;
+      const permMap = agentDef?.mappings?.permission || null;
 
+      if (effortSel) {
+        const supportsAnyEffort = !effortMap || Object.values(effortMap).some(item => item?.mapped === true);
+        effortSel.disabled = !supportsAnyEffort;
+        effortSel.title = supportsAnyEffort ? '' : '当前 Agent 不支持命令行推理强度参数';
+        const modelId = modelInp?.value.trim() || this.settings?.agentDefaults?.[agentId]?.model;
+        this.syncEffortSelect(effortSel, agentId, modelId, effortMap);
+      }
+
+      if (permSel && permMap) {
+        Array.from(permSel.options).forEach((opt) => {
+          if (!opt.value) return;
+          const mapped = permMap[opt.value]?.mapped !== false;
+          opt.disabled = !mapped;
+        });
+        if (permSel.value && permMap[permSel.value]?.mapped === false) {
+          permSel.value = '';
+        }
+      }
+      return effortMap;
+    };
+
+    let hasLocalPreview = false;
+    const defaultsFor = agentId => this.settings?.agentDefaults?.[agentId] || {};
+    const updatePreviewAndRisk = () => {
+      hasLocalPreview = true;
+      const selectedAgent = agentSel?.value || curAgent;
+      const effortMap = syncExecControlsForAgent(selectedAgent);
+      const defaults = defaultsFor(selectedAgent);
+      const selectedPerm = permSel?.value || defaults.permission;
+      const selectedModel = modelInp?.value.trim() || defaults.model;
+      const requestedEffort = effortSel?.value || defaults.effort;
+      const selectedEffort = this.supportsEffort(selectedAgent, selectedModel, requestedEffort, effortMap) ? requestedEffort : null;
       const isAuto = selectedPerm === 'auto';
       if (riskBanner) riskBanner.style.display = isAuto ? 'block' : 'none';
       if (previewBox) previewBox.classList.toggle('command-pre-danger', isAuto);
-
-      const previewText = this.computeCommandPreview(selectedAgent, {
-        model: selectedModel,
-        effort: selectedEffort,
-        permission: selectedPerm
-      }, '执行当前任务');
-      if (previewCode) previewCode.textContent = previewText;
+      if (previewCode) previewCode.textContent = this.computeCommandPreview(selectedAgent, {
+        model: selectedModel, effort: selectedEffort, permission: selectedPerm
+      }, preview.prompt || (isEn ? 'Task prompt' : '执行当前任务'));
     };
 
     if (permSel) permSel.onchange = updatePreviewAndRisk;
@@ -3468,26 +4723,24 @@ class AgentTaskBoardApp {
     if (modelInp) modelInp.oninput = updatePreviewAndRisk;
     if (agentSel) {
       agentSel.onchange = () => {
-        const newAgent = agentSel.value;
-        const agentDefaults = this.settings?.agentDefaults || {
-          antigravity: { model: 'gemini-3.8-flash-high', effort: 'high', permission: 'ask' },
-          codex: { model: 'gpt-6.1-sol', effort: 'high', permission: 'ask' },
-          gemini: { model: 'gemini-2.5-pro', effort: 'high', permission: 'ask' },
-          claude: { model: 'claude-3-7-sonnet-20250219', effort: 'high', permission: 'ask' }
-        };
-        const defs = agentDefaults[newAgent] || {};
-        if (modelInp) {
-          modelInp.value = defs.model || '';
-        }
-        if (effortSel) {
-          effortSel.value = defs.effort || '';
-        }
-        if (permSel) {
-          permSel.value = defs.permission || '';
-        }
+        if (modelInp) modelInp.value = '';
+        if (effortSel) effortSel.value = '';
+        if (permSel) permSel.value = '';
+        if (riskChk) riskChk.checked = false;
         updatePreviewAndRisk();
+        loadCodexEffortOptions();
       };
     }
+    const loadCodexEffortOptions = () => {
+      if ((agentSel?.value || curAgent) !== 'codex' || this._codexModels) return;
+      this.fetchAgentModels('codex').then(() => {
+        if (!agentSel?.isConnected || agentSel.value !== 'codex') return;
+        if (hasLocalPreview) updatePreviewAndRisk();
+        else syncExecControlsForAgent('codex');
+      }).catch(() => {});
+    };
+    syncExecControlsForAgent(agentSel?.value || curAgent);
+    loadCodexEffortOptions();
 
     if (fetchModelsBtn) {
       fetchModelsBtn.onclick = async () => {
@@ -3495,22 +4748,15 @@ class AgentTaskBoardApp {
         fetchModelsBtn.disabled = true;
         fetchModelsBtn.textContent = '⏳ 获取中...';
         try {
-          const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}/models`);
-          if (res.ok) {
-            const data = await res.json();
-            const models = data.models || [];
-            const datalist = document.getElementById('task-exec-models-datalist');
-            if (datalist) {
-              datalist.innerHTML = models.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label || m.id)}</option>`).join('');
-            }
-            if (models.length > 0 && !modelInp.value) {
-              modelInp.value = models[0].id;
-              updatePreviewAndRisk();
-            }
-            showToast(`已获取到 ${models.length} 个推荐模型`);
-          } else {
-            showToast('未获取到推荐模型列表');
+          const models = await this.fetchAgentModels(agentId);
+          if (!agentSel?.isConnected || agentSel.value !== agentId) return;
+          const datalist = document.getElementById('task-exec-models-datalist');
+          if (datalist) {
+            datalist.innerHTML = models.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label || m.id)}</option>`).join('');
           }
+          if (models.length > 0 && !modelInp.value) modelInp.value = models[0].id;
+          updatePreviewAndRisk();
+          showToast(`已获取到 ${models.length} 个推荐模型`);
         } catch {
           showToast('获取模型列表失败');
         } finally {
@@ -3547,7 +4793,7 @@ class AgentTaskBoardApp {
     if (saveBtn) {
       saveBtn.onclick = () => {
         const perm = permSel?.value || null;
-        const isAuto = perm === 'auto';
+        const isAuto = (perm || defaultsFor(agentSel?.value || curAgent).permission) === 'auto';
         if (isAuto && (!riskChk || !riskChk.checked)) {
           showToast('选择全部自动批准 (auto) 必须勾选“我了解风险”确认框！');
           return;
@@ -3556,18 +4802,18 @@ class AgentTaskBoardApp {
         const payload = {
           agent: agentSel?.value || null,
           model: modelInp?.value?.trim() || null,
-          effort: effortSel?.value || null,
+          effort: effortSel?.disabled ? null : (effortSel?.value || null),
           permission: perm,
           riskConfirmed: isAuto ? Boolean(riskChk?.checked) : false
         };
 
-        this.saveTaskExecSettings(t.id, payload, container);
+        this.saveTaskExecSettings(t.id, payload);
       };
     }
 
     if (resetBtn) {
       resetBtn.onclick = () => {
-        this.resetTaskExecSettings(t.id, container);
+        this.resetTaskExecSettings(t.id);
       };
     }
 
@@ -3575,50 +4821,7 @@ class AgentTaskBoardApp {
     const syncCmdBtn = document.getElementById('btn-sync-task-cmd-file');
     const copyCmdBtn = document.getElementById('btn-copy-task-cmd-file');
 
-    const loadCommandFile = async () => {
-      try {
-        const res = await fetch(`/api/tasks/${encodeURIComponent(t.id)}/command`);
-        if (res.ok) {
-          const data = await res.json();
-          if (fileCmdCode) fileCmdCode.textContent = data.commandLineText || data.raw || '未配置命令';
-        } else {
-          if (fileCmdCode) fileCmdCode.textContent = '暂无 command.txt 文件（可点击“同步写入命令”生成）';
-        }
-      } catch {
-        if (fileCmdCode) fileCmdCode.textContent = '读取 command.txt 失败';
-      }
-    };
-    loadCommandFile();
-
-    if (syncCmdBtn) {
-      syncCmdBtn.onclick = async () => {
-        syncCmdBtn.disabled = true;
-        syncCmdBtn.textContent = '⏳ 写入中...';
-        try {
-          const res = await fetch(`/api/tasks/${encodeURIComponent(t.id)}/command`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ autoTrigger: true })
-          });
-          if (res.status === 401 || res.status === 403) {
-            this.showAuthModal(() => syncCmdBtn.click());
-            return;
-          }
-          if (res.ok) {
-            showToast('已更新预置命令文件');
-            await loadCommandFile();
-          } else {
-            const err = await res.json();
-            alert(err.error || '写入失败');
-          }
-        } catch {
-          showToast('网络请求异常');
-        } finally {
-          syncCmdBtn.disabled = false;
-          syncCmdBtn.textContent = '🔄 同步写入命令';
-        }
-      };
-    }
+    if (syncCmdBtn) syncCmdBtn.onclick = () => this.writeTaskExecutionSettings(t.id, 'command', 'POST', {});
 
     if (copyCmdBtn) {
       copyCmdBtn.onclick = () => {
@@ -3636,7 +4839,7 @@ class AgentTaskBoardApp {
     const isCodex = agentId === 'codex';
     const isGemini = agentId === 'gemini';
 
-    const cmd = isAgy ? 'agy' : (isCodex ? 'codex' : (isGemini ? 'gemini' : agentId));
+    const cmd = this.settings?.agentCustomPaths?.[agentId] || (isAgy ? 'agy' : agentId);
     const parts = [cmd];
 
     if (isCodex) {
@@ -3649,7 +4852,11 @@ class AgentTaskBoardApp {
     }
 
     if (settings.effort) {
-      if (isAgy) parts.push('--effort', settings.effort);
+      const allowed = ['low', 'medium', 'high', 'xhigh', 'max'];
+      if (isAgy && allowed.includes(settings.effort)) {
+        const cap = /-(low|medium|high)$/i.exec(settings.model || '')?.[1].toLowerCase();
+        parts.push('--effort', cap && allowed.indexOf(cap) < allowed.indexOf(settings.effort) ? cap : settings.effort);
+      } else if (isCodex) parts.push('-c', `model_reasoning_effort=${settings.effort}`);
     }
 
     if (settings.permission) {
@@ -3661,7 +4868,6 @@ class AgentTaskBoardApp {
         if (settings.permission === 'accept-edits') parts.push('-s', 'workspace-write');
         else if (settings.permission === 'plan') parts.push('-s', 'read-only');
         else if (settings.permission === 'auto') parts.push('-s', 'workspace-write');
-        else parts.push('-s', 'workspace-write');
       } else if (isGemini) {
         if (settings.permission === 'ask') parts.push('--approval-mode', 'default');
         else if (settings.permission === 'accept-edits') parts.push('--approval-mode', 'auto_edit');
@@ -3681,61 +4887,75 @@ class AgentTaskBoardApp {
     }
 
     if (prompt) {
+      if (isCodex && prompt.startsWith('-')) parts.push('--');
       parts.push(prompt);
     }
 
-    return parts.map(p => /[\s"']/.test(p) ? `"${p.replace(/"/g, '\\"')}"` : p).join(' ');
+    return parts.map(p => /[\s"']/.test(p) ? `"${p.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"` : p).join(' ');
   }
 
-  async saveTaskExecSettings(taskId, payload, container) {
-    try {
-      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/exec-settings`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-
-      if (res.status === 401 || res.status === 403) {
-        this.showAuthModal(() => this.saveTaskExecSettings(taskId, payload, container));
-        return;
-      }
-
-      const data = await res.json();
-      if (!res.ok) {
-        showToast(data.error || '保存执行设置失败');
-        return;
-      }
-
-      this.activeTask.execSettings = data;
-      showToast('单次执行设置已保存');
-      this.renderDrawerExecContent(container);
-    } catch {
-      showToast('网络请求异常');
-    }
+  saveTaskExecSettings(taskId, payload) {
+    return this.writeTaskExecutionSettings(taskId, 'exec-settings', 'POST', payload);
   }
 
-  async resetTaskExecSettings(taskId, container) {
+  resetTaskExecSettings(taskId) {
+    return this.writeTaskExecutionSettings(taskId, 'exec-settings', 'DELETE');
+  }
+
+  async writeTaskExecutionSettings(taskId, section, method, payload) {
+    if (this._execSettingsMutation || this.activeTask?.task?.id !== taskId) return;
+    const drawerRequestId = this._drawerRequestId;
+    const workDirectory = this.currentDirectory;
+    const isCurrentDrawer = () => drawerRequestId === this._drawerRequestId && this.activeTask?.task?.id === taskId;
+    const buttons = ['btn-save-task-exec', 'btn-reset-task-exec', 'btn-sync-task-cmd-file']
+      .map(id => document.getElementById(id)).filter(Boolean);
+    buttons.forEach(button => { button.disabled = true; });
+    this._execDetailVersion++;
+    const isEn = _getLanguage() === 'en';
+    const pending = { taskId, request: fetch(`/api/tasks/${encodeURIComponent(taskId)}/${section}`, {
+      method,
+      ...(payload ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) } : {})
+    }) };
+    this._execSettingsMutation = pending;
     try {
-      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/exec-settings`, {
-        method: 'DELETE'
-      });
-
-      if (res.status === 401 || res.status === 403) {
-        this.showAuthModal(() => this.resetTaskExecSettings(taskId, container));
+      const res = await pending.request;
+      if (res.status === 401) {
+        if (isCurrentDrawer()) this.showAuthModal(() => {
+          if (isCurrentDrawer()) this.writeTaskExecutionSettings(taskId, section, method, payload);
+        });
         return;
       }
-
       const data = await res.json();
-      if (!res.ok) {
-        showToast(data.error || '重置执行设置失败');
+      if (!res.ok || !data.success) {
+        showToast(data.error || (isEn ? 'Could not save the execution settings' : '保存执行设置失败'));
         return;
       }
-
-      this.activeTask.execSettings = data;
-      showToast('已清除单次覆盖，恢复卡片与默认设置');
-      this.renderDrawerExecContent(container);
+      if (data.snapshot && (!workDirectory || this.isPathMatch(workDirectory, this.currentDirectory))) this.handleSnapshot(data.snapshot);
+      if (isCurrentDrawer()) {
+        this._execDetailVersion++;
+        const task = this.snapshot?.tasks?.find(item => item.id === taskId) || data.task;
+        this.activeTask = {
+          ...this.activeTask, task, execSettings: data,
+          commandContent: data.commandContent, commandPath: data.commandPath, presetCommandLine: data.presetCommandLine
+        };
+        const tab = document.querySelector('.drawer-tab.active')?.dataset?.tab;
+        if (tab) this.renderDrawerContent(tab);
+      }
+      if (method === 'DELETE') {
+        showToast(isEn ? 'Override cleared. The synchronized card and preset remain in effect.' : '已清除覆盖，继续使用已同步的卡片与预置命令');
+      } else if (data.sync) {
+        const label = status => isEn ? (status === 'updated' ? 'updated' : 'already current') : (status === 'updated' ? '已更新' : '已一致');
+        const command = isEn ? `Command preset ${label(data.sync.command)}` : `预置命令${label(data.sync.command)}`;
+        if (section === 'command') showToast(command);
+        else showToast(isEn ? `Settings saved. Card ${label(data.sync.card)}. ${command}.` : `设置已保存，任务卡片${label(data.sync.card)}，${command}`);
+      } else {
+        showToast(isEn ? 'Settings saved. Reload the board server to verify card and command sync.' : '设置已保存。请重载看板服务后核对卡片和预置命令');
+      }
     } catch {
-      showToast('网络请求异常');
+      showToast(isEn ? 'Network request failed' : '网络请求异常');
+    } finally {
+      if (this._execSettingsMutation === pending) this._execSettingsMutation = null;
+      buttons.forEach(button => { button.disabled = false; });
     }
   }
 
@@ -3946,22 +5166,18 @@ class AgentTaskBoardApp {
 
     const loadModelSuggestions = async (agentId, showNotification = false) => {
       try {
-        const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}/models`);
-        if (res.ok) {
-          const data = await res.json();
-          const models = data.models || [];
-          const datalist = document.getElementById('agent-model-suggestions');
-          if (datalist) {
-            datalist.innerHTML = models.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label || m.id)}</option>`).join('');
-          }
-          if (showNotification) {
-            const preview = models.slice(0, 3).map(m => m.id).join('、');
-            showToast(`已获取到 ${models.length} 个推荐模型${preview ? `（如 ${preview} 等）` : ''}`);
-          }
-          return models;
-        } else if (showNotification) {
-          showToast('未获取到该 Agent 的模型列表');
+        const models = await this.fetchAgentModels(agentId);
+        if (sel.value !== agentId) return [];
+        const datalist = document.getElementById('agent-model-suggestions');
+        if (datalist) {
+          datalist.innerHTML = models.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label || m.id)}</option>`).join('');
         }
+        syncDefaultEffort();
+        if (showNotification) {
+          const preview = models.slice(0, 3).map(m => m.id).join('、');
+          showToast(`已获取到 ${models.length} 个推荐模型${preview ? `（如 ${preview} 等）` : ''}`);
+        }
+        return models;
       } catch {
         if (showNotification) {
           showToast('获取模型列表失败');
@@ -3970,12 +5186,18 @@ class AgentTaskBoardApp {
       return [];
     };
 
+    const syncDefaultEffort = () => {
+      const mapping = this._cachedAgentsList?.find(agent => agent.id === sel.value)?.mappings?.effort;
+      this.syncEffortSelect(effortInp, sel.value, modelInp.value.trim(), mapping);
+    };
+
     const loadAgentValues = (agentId) => {
       this._currentEditingAgentDefaultId = agentId;
       const def = this._agentDefaults?.[agentId] || standardDefaults[agentId] || {};
       modelInp.value = def.model ?? '';
       effortInp.value = def.effort ?? '';
       permInp.value = def.permission ?? '';
+      syncDefaultEffort();
       loadModelSuggestions(agentId);
     };
 
@@ -3988,7 +5210,10 @@ class AgentTaskBoardApp {
       defAgentSel.onchange = () => this.updatePromptPreview();
     }
 
-    modelInp.oninput = () => this.saveCurrentAgentDefaultInputs();
+    modelInp.oninput = () => {
+      syncDefaultEffort();
+      this.saveCurrentAgentDefaultInputs();
+    };
     effortInp.onchange = () => this.saveCurrentAgentDefaultInputs();
     permInp.onchange = () => this.saveCurrentAgentDefaultInputs();
     modelInp.addEventListener('focus', () => {
@@ -4004,6 +5229,7 @@ class AgentTaskBoardApp {
           const models = await loadModelSuggestions(agentId, true);
           if (models.length > 0 && !modelInp.value) {
             modelInp.value = models[0].id;
+            syncDefaultEffort();
             this.saveCurrentAgentDefaultInputs();
           }
           modelInp.focus();
@@ -4261,6 +5487,7 @@ class AgentTaskBoardApp {
         return;
       }
 
+      const prevDir = this.currentDirectory;
       this.settings = data.settings;
       if (data.settings?.workDirectory) {
         this.currentDirectory = data.settings.workDirectory;
@@ -4270,6 +5497,9 @@ class AgentTaskBoardApp {
       }
       await this.loadDirectories();
       this.renderSidebar();
+      if (!this.isPathMatch(prevDir, this.currentDirectory)) {
+        await this.syncChatForDirectoryChange(prevDir);
+      }
       this.closeSettingsModal();
       showToast('设置已成功保存');
 
@@ -5189,24 +6419,44 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
     let currentY = 0;
     let isPulling = false;
     const indicator = document.getElementById('pull-refresh-bar');
+    const getTasksScrollTop = () => {
+      const panel = document.getElementById('panel-tasks');
+      return panel ? panel.scrollTop : 0;
+    };
+    const isAtTop = () => window.scrollY === 0 && getTasksScrollTop() === 0;
+    const canStartPull = (target) => {
+      if (this.activeWorkspaceTab !== 'tasks') return false;
+      if (!isAtTop()) return false;
+      if (!target || typeof target.closest !== 'function') return true;
+      if (target.closest('#app-sidebar, #task-drawer, .modal-overlay, .modal-backdrop, #canvas-viewport, #panel-chat')) {
+        return false;
+      }
+      return true;
+    };
 
     window.addEventListener('touchstart', (e) => {
-      if (window.scrollY === 0) {
+      if (e.touches?.[0] && canStartPull(e.target)) {
         startY = e.touches[0].pageY;
+        currentY = startY;
         isPulling = true;
       }
     }, { passive: true });
 
     window.addEventListener('touchmove', (e) => {
-      if (!isPulling) return;
+      if (!isPulling || !e.touches?.[0]) return;
       currentY = e.touches[0].pageY;
       const pullDist = currentY - startY;
 
-      if (pullDist > 10 && window.scrollY === 0) {
+      if (pullDist > 10 && isAtTop() && this.activeWorkspaceTab === 'tasks') {
         if (indicator) {
           indicator.style.display = 'flex';
-          indicator.textContent = pullDist > 70 ? '松开立即刷新看板...' : '下拉以刷新看板...';
+          indicator.textContent = pullDist > 70
+            ? (_getLanguage() === 'en' ? 'Release to refresh...' : '松开立即刷新看板...')
+            : _t('pull.refresh');
         }
+      } else if (pullDist < 0) {
+        isPulling = false;
+        if (indicator) indicator.style.display = 'none';
       }
     }, { passive: true });
 
@@ -5217,8 +6467,8 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
       startY = 0;
       currentY = 0;
 
-      if (pullDist > 70 && window.scrollY === 0) {
-        if (indicator) indicator.textContent = '正在刷新...';
+      if (pullDist > 70 && isAtTop() && this.activeWorkspaceTab === 'tasks') {
+        if (indicator) indicator.textContent = _getLanguage() === 'en' ? 'Refreshing...' : '正在刷新...';
         await this.triggerManualRefresh();
       }
 
@@ -5862,14 +7112,6 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
       e.target.select();
     });
 
-    // View Switch (Grid / Table / Canvas)
-    document.querySelectorAll('.view-btn').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        const mode = e.currentTarget.dataset.view;
-        this.switchView(mode);
-      });
-    });
-
     // Filter Status click on Stat cards (multi-select toggle)
     document.querySelectorAll('.stat-card').forEach(card => {
       card.addEventListener('click', (e) => {
@@ -6138,7 +7380,6 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
       }
     };
 
-    document.getElementById('tasks-grid')?.addEventListener('click', handleTaskAction);
     document.getElementById('tasks-table-body')?.addEventListener('click', handleTaskAction);
     const handleTaskSelection = (e) => {
       const input = e.target.closest('.task-select');
@@ -6147,42 +7388,13 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
         this.toggleTaskSelection(input.dataset.id, input.checked);
       }
     };
-    document.getElementById('tasks-grid')?.addEventListener('change', handleTaskSelection);
     document.getElementById('tasks-table-body')?.addEventListener('change', handleTaskSelection);
-    document.getElementById('tasks-grid')?.addEventListener('dragstart', (e) => {
-      const card = e.target.closest('.task-card');
-      if (card) e.dataTransfer?.setData('text/plain', card.dataset.id);
-    });
-    document.getElementById('tasks-grid')?.addEventListener('click', (e) => {
-      const port = e.target.closest('.task-port');
-      if (port) {
-        e.stopPropagation();
-        this.handleTaskPortClick(port);
-      }
-    });
-    document.getElementById('tasks-grid')?.addEventListener('dragover', (e) => {
-      const port = e.target.closest('.task-port');
-      if (!port) return;
-      e.preventDefault();
-      port.classList.add('drop-target');
-    });
-    document.getElementById('tasks-grid')?.addEventListener('dragleave', (e) => {
-      const port = e.target.closest('.task-port');
-      if (port) port.classList.remove('drop-target');
-    });
-    document.getElementById('tasks-grid')?.addEventListener('drop', (e) => {
-      const port = e.target.closest('.task-port');
-      if (!port) return;
-      e.preventDefault();
-      port.classList.remove('drop-target');
-      const source = e.dataTransfer?.getData('text/plain');
-      if (!source || source === port.dataset.id) return;
-      if (port.dataset.taskPort === 'out') this.addTaskLink(port.dataset.id, source);
-      else this.addTaskLink(source, port.dataset.id);
-    });
     window.addEventListener('resize', debounce(() => {
-      this.renderTaskLinks();
-      if (this.viewMode === 'canvas') this.renderCanvasEdges();
+      if (this.activeWorkspaceTab && this.activeWorkspaceTab !== 'tasks') {
+        this._needsTaskLayoutRefresh = true;
+        return;
+      }
+      if (this.viewMode !== 'table') this.renderCanvasEdges();
     }, 100));
 
     // Drawer Tabs

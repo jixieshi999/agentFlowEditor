@@ -12,7 +12,7 @@ import { LayoutStore } from '../lib/layout-store.js';
 import { ChainStore } from '../lib/chain-store.js';
 import { buildTaskGraph, assertAcyclicGraph } from '../lib/task-graph.js';
 import { assertParameterSchema, validateParameters, checkOutputDocument } from '../lib/parameter-contract.js';
-import { safeExec, ConcurrencyQueue } from '../lib/safe-exec.js';
+import { safeExec, ConcurrencyQueue, isProcessAlive, killProcessTree } from '../lib/safe-exec.js';
 import { createServer } from '../server.js';
 
 const caseRoot = path.resolve(import.meta.dirname, '../../.verification/orchestration/cases');
@@ -23,7 +23,7 @@ function fixture(t, execute = async () => ({ exitCode: 0 }), extra = {}) {
   const settings = { workDirectory: dir, taskSubdirectory: 'tasks', maxConcurrentTasks: 1, ...extra };
   const layout = new LayoutStore(), chains = new ChainStore();
   const monitor = new TaskMonitor(() => settings, null, () => chains.load(dir), null, { layoutStore: layout, safeExecFn: execute });
-  t.after(() => { monitor.stop(); fs.rmSync(dir, { force: true, recursive: true }); });
+  t.after(() => { monitor.stop(); fs.rmSync(dir, { force: true, recursive: true, maxRetries: 10, retryDelay: 50 }); });
   function card(id, overrides = {}, content = '') {
     const value = { schema: 1, id, title: id, source: 'codex', taskDoc: `tasks/${id}.md`, feedbackDoc: `tasks/${id}.feedback.md`,
       doneMarker: `DONE-${id}`, autoStart: false, ...overrides };
@@ -67,6 +67,16 @@ test('command serialization preserves quotes, empty arguments and Windows paths'
   const args = ['', 'with spaces', 'say "hello"', 'C:\\my files\\', 'model_reasoning_effort="high"'];
   assert.deepEqual(tokenizeCommandLine(argsToCommandLineText('node', args)), ['node', ...args]);
   assert.throws(() => tokenizeCommandLine('node "unfinished'), /未闭合/);
+});
+
+test('readParameterDocument strips UTF-8 BOM correctly and parses valid JSON', t => {
+  const f = fixture(t);
+  const p = path.join(f.dir, 'test-bom.output.json');
+  fs.writeFileSync(p, '\uFEFF' + JSON.stringify({ schema: 1, taskId: 'test', parameters: { foo: 'bar' } }));
+  const res = f.monitor.readParameterDocument(p);
+  assert.equal(res.readable, true);
+  assert.equal(res.error, null);
+  assert.deepEqual(res.value.parameters, { foo: 'bar' });
 });
 
 test('real Node processes complete a parallel fan-in pipeline using per-run input snapshots', async t => {
@@ -323,5 +333,230 @@ test('codex command with legacy or invalid -a / --ask-for-approval flag strips -
   assert.equal(args.includes('-s'), true);
   assert.equal(args.includes('danger-full-access'), true);
   assert.equal(args.includes('--skip-git-repo-check'), true);
+});
+
+test('AFE restart preserves finished detached task and triggers downstream upon completion while server was down', async t => {
+  const dir = fs.mkdtempSync(path.join(caseRoot, 'case-'));
+  const tasksDir = path.join(dir, 'tasks');
+  const scriptsDir = path.join(dir, 'scripts');
+  const dataDir = path.join(dir, '.state', 'data');
+  fs.mkdirSync(tasksDir, { recursive: true });
+  fs.mkdirSync(scriptsDir, { recursive: true });
+
+  let app1 = null;
+  let app2 = null;
+  const trackedPids = new Set();
+
+  t.after(async () => {
+    if (app1) await app1.close({ preserveDetached: false }).catch(() => {});
+    if (app2) await app2.close({ preserveDetached: false }).catch(() => {});
+    for (const pid of trackedPids) {
+      if (isProcessAlive(pid)) {
+        await killProcessTree(pid).catch(() => {});
+      }
+    }
+    fs.rmSync(dir, { force: true, recursive: true });
+  });
+
+  fs.writeFileSync(path.join(tasksDir, 'A.md'), '# Task A\n', 'utf8');
+  fs.writeFileSync(path.join(tasksDir, 'A.feedback.md'), '', 'utf8');
+  fs.writeFileSync(path.join(tasksDir, 'A.json'), JSON.stringify({
+    schema: 1, id: 'A', title: 'A', source: 'codex',
+    taskDoc: 'tasks/A.md', feedbackDoc: 'tasks/A.feedback.md',
+    doneMarker: 'DONE-A', autoStart: false
+  }), 'utf8');
+
+  fs.writeFileSync(path.join(tasksDir, 'B.md'), '# Task B\n', 'utf8');
+  fs.writeFileSync(path.join(tasksDir, 'B.feedback.md'), '', 'utf8');
+  fs.writeFileSync(path.join(tasksDir, 'B.json'), JSON.stringify({
+    schema: 1, id: 'B', title: 'B', source: 'codex',
+    taskDoc: 'tasks/B.md', feedbackDoc: 'tasks/B.feedback.md',
+    doneMarker: 'DONE-B', autoStart: false,
+    dependsOn: ['A'], autoTrigger: true
+  }), 'utf8');
+
+  const scriptA = path.join(scriptsDir, 'run-a.mjs');
+  const scriptB = path.join(scriptsDir, 'run-b.mjs');
+  fs.writeFileSync(scriptA, [
+    "import fs from 'node:fs';",
+    "import path from 'node:path';",
+    'const workDir = process.argv[2];',
+    'setTimeout(() => {',
+    "  fs.writeFileSync(path.join(workDir, 'tasks', 'A.output.json'), JSON.stringify({ schema: 1, taskId: 'A', runId: process.env.AGENT_TASK_RUN_ID || null, parameters: { fromA: 'ok' } }), 'utf8');",
+    "  fs.appendFileSync(path.join(workDir, 'tasks', 'A.feedback.md'), '\\nDONE-A\\n', 'utf8');",
+    "  console.log('task-A-finished', process.env.AGENT_TASK_RUN_ID || '');",
+    '}, 350);'
+  ].join('\n'), 'utf8');
+  fs.writeFileSync(scriptB, [
+    "import fs from 'node:fs';",
+    "import path from 'node:path';",
+    'const workDir = process.argv[2];',
+    "fs.appendFileSync(path.join(workDir, 'tasks', 'B.feedback.md'), '\\nDONE-B\\n', 'utf8');",
+    "console.log('task-B-finished', process.env.AGENT_TASK_RUN_ID || '');"
+  ].join('\n'), 'utf8');
+
+  const nodeBin = process.execPath.replace(/\\/g, '/');
+  fs.writeFileSync(
+    path.join(tasksDir, 'A.command.txt'),
+    `【命令】\n"${nodeBin}" "${scriptA.replace(/\\/g, '/')}" "${dir.replace(/\\/g, '/')}"\n`,
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(tasksDir, 'B.command.txt'),
+    `【命令】\n"${nodeBin}" "${scriptB.replace(/\\/g, '/')}" "${dir.replace(/\\/g, '/')}"\n`,
+    'utf8'
+  );
+
+  app1 = createServer({ port: 0, workDir: dir, dataDir });
+  await app1.startPromise;
+  await app1.monitor.startTask('A');
+
+  let runA;
+  await eventually(() => {
+    runA = app1.monitor.runs.latest(dir, 'A');
+    return Boolean(runA && runA.status === 'Running' && runA.pid && runA.statusFile);
+  });
+  trackedPids.add(runA.pid);
+  if (runA.workerPid) trackedPids.add(runA.workerPid);
+
+  await app1.close();
+  app1 = null;
+
+  assert.equal(isProcessAlive(runA.pid), true, 'detached agent child must stay alive across server close');
+
+  // Wait until the detached task exits and writes DONE-A while AFE is completely offline.
+  await eventually(() => {
+    const feedback = fs.readFileSync(path.join(tasksDir, 'A.feedback.md'), 'utf8');
+    if (!feedback.includes('DONE-A')) return false;
+    try {
+      const statusDoc = JSON.parse(fs.readFileSync(runA.statusFile, 'utf8'));
+      return statusDoc.state === 'exited' && statusDoc.exitCode === 0;
+    } catch {
+      return false;
+    }
+  });
+
+  app2 = createServer({ port: 0, workDir: dir, dataDir });
+  await app2.startPromise;
+
+  await eventually(async () => {
+    await app2.monitor.refresh();
+    const entryA = app2.monitor.findEntry('A');
+    const entryB = app2.monitor.findEntry('B');
+    const latestB = app2.monitor.runs.latest(dir, 'B');
+    if (latestB?.pid) trackedPids.add(latestB.pid);
+    if (latestB?.workerPid) trackedPids.add(latestB.workerPid);
+    return entryA?.state?.lastStatus === 'Completed'
+      && entryB?.state?.lastStatus === 'Completed'
+      && latestB?.status === 'Completed';
+  });
+
+  assert.equal(app2.monitor.runs.latest(dir, 'A').status, 'Completed');
+  const stdoutLogFile = path.join(dir, '.state', 'runs', `${runA.runId}.attempt-1.stdout.log`);
+  assert.match(fs.readFileSync(stdoutLogFile, 'utf8'), /task-A-finished/);
+  const finalStatusDoc = JSON.parse(fs.readFileSync(runA.statusFile, 'utf8'));
+  assert.match(finalStatusDoc.stdout, /task-A-finished/);
+});
+
+test('AFE restart re-attaches to long-running detached task and can cancel it cleanly', async t => {
+  const dir = fs.mkdtempSync(path.join(caseRoot, 'case-'));
+  const tasksDir = path.join(dir, 'tasks');
+  const scriptsDir = path.join(dir, 'scripts');
+  const dataDir = path.join(dir, '.state', 'data');
+  fs.mkdirSync(tasksDir, { recursive: true });
+  fs.mkdirSync(scriptsDir, { recursive: true });
+
+  let app1 = null;
+  let app2 = null;
+  const trackedPids = new Set();
+
+  t.after(async () => {
+    if (app1) await app1.close({ preserveDetached: false }).catch(() => {});
+    if (app2) await app2.close({ preserveDetached: false }).catch(() => {});
+    for (const pid of trackedPids) {
+      if (isProcessAlive(pid)) {
+        await killProcessTree(pid).catch(() => {});
+      }
+    }
+    fs.rmSync(dir, { force: true, recursive: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  fs.writeFileSync(path.join(tasksDir, 'A.md'), '# Long Task A\n', 'utf8');
+  fs.writeFileSync(path.join(tasksDir, 'A.feedback.md'), '', 'utf8');
+  fs.writeFileSync(path.join(tasksDir, 'A.json'), JSON.stringify({
+    schema: 1, id: 'A', title: 'A', source: 'codex',
+    taskDoc: 'tasks/A.md', feedbackDoc: 'tasks/A.feedback.md',
+    doneMarker: 'DONE-A', autoStart: false
+  }), 'utf8');
+
+  const scriptA = path.join(scriptsDir, 'long-a.mjs');
+  fs.writeFileSync(scriptA, [
+    "console.log('long-task-started');",
+    'setInterval(() => {}, 1000);'
+  ].join('\n'), 'utf8');
+
+  const nodeBin = process.execPath.replace(/\\/g, '/');
+  fs.writeFileSync(
+    path.join(tasksDir, 'A.command.txt'),
+    `【命令】\n"${nodeBin}" "${scriptA.replace(/\\/g, '/')}"\n`,
+    'utf8'
+  );
+
+  app1 = createServer({ port: 0, workDir: dir, dataDir });
+  await app1.startPromise;
+  await app1.monitor.startTask('A');
+
+  let runA;
+  await eventually(() => {
+    runA = app1.monitor.runs.latest(dir, 'A');
+    return Boolean(runA && runA.status === 'Running' && runA.pid && runA.workerPid);
+  });
+  trackedPids.add(runA.pid);
+  trackedPids.add(runA.workerPid);
+
+  await app1.close();
+  app1 = null;
+
+  assert.equal(isProcessAlive(runA.pid), true, 'child PID must keep running after app1.close()');
+  assert.equal(isProcessAlive(runA.workerPid), true, 'worker PID must keep running after app1.close()');
+
+  app2 = createServer({ port: 0, workDir: dir, dataDir });
+  await app2.startPromise;
+
+  const reattached = app2.monitor.runs.latest(dir, 'A');
+  assert.equal(reattached.status, 'Running');
+  assert.equal(app2.monitor.findEntry('A').state.lastStatus, 'Running');
+
+  await app2.monitor.stopTask('A');
+  await eventually(() => app2.monitor.runs.latest(dir, 'A').status === 'Cancelled');
+  await eventually(() => !isProcessAlive(runA.pid) && !isProcessAlive(runA.workerPid));
+});
+
+test('monitor syncs live PROGRESS lines from feedbackDoc during Running run without premature completion', async t => {
+  let resolveRun;
+  const f = fixture(t, (_cmd, _args, options) => new Promise(resolve => {
+    options.onSpawn({ pid: null });
+    options.signal?.addEventListener('abort', () => resolve({ exitCode: null, aborted: true }), { once: true });
+    resolveRun = resolve;
+  }));
+  f.card('A', { totalStages: 4 }, 'PROGRESS: old pre-launch progress\n');
+  await f.monitor.refresh();
+  await f.monitor.startTask('A');
+  await eventually(() => f.monitor.runs.latest(f.dir, 'A')?.status === 'Running');
+
+  fs.appendFileSync(path.join(f.dir, 'tasks', 'A.feedback.md'), 'PROGRESS: stage 1 done\nPROGRESS: stage 2 done\nDONE-A\n', 'utf8');
+  const duringRun = await f.monitor.refresh();
+  const itemDuring = duringRun.tasks.find(item => item.id === 'A');
+  assert.equal(itemDuring.status, 'Running');
+  assert.equal(itemDuring.completedStages, 2);
+  assert.equal(itemDuring.totalStages, 4);
+  assert.equal(itemDuring.lastProgress, 'PROGRESS: stage 2 done');
+
+  resolveRun({ exitCode: 0 });
+  await eventually(async () => {
+    await f.monitor.refresh();
+    return f.monitor.findEntry('A').state.lastStatus === 'Completed';
+  });
+  assert.equal(f.monitor.runs.latest(f.dir, 'A').status, 'Completed');
 });
 

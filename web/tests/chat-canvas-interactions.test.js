@@ -108,3 +108,78 @@ test('canvas edges leave the parent bottom and enter the child top, including zo
   assert.match(paths, /d="M 140 120 C 140 220, 340 220, 340 320"/);
   assert.match(paths, /data-parent="parent" data-child="child"/);
 });
+
+test('canvas edges route horizontally (LTR, RTL) and draw U-turn arcs at serpentine row wraps', () => {
+  let paths;
+  const svg = { innerHTML: '', style: {}, querySelector: () => null, insertAdjacentHTML: (_position, html) => { paths = html; }, querySelectorAll: () => [] };
+  const stage = { getBoundingClientRect: () => ({ left: 0, top: 0 }), scrollWidth: 800, scrollHeight: 400 };
+  const cards = {
+    '.canvas-node-card[data-id="T1"]': { dataset: { band: '0', dir: 'ltr' }, getBoundingClientRect: () => ({ left: 0, top: 0, bottom: 100, width: 200, height: 100 }) },
+    '.canvas-node-card[data-id="T2"]': { dataset: { band: '0', dir: 'ltr' }, getBoundingClientRect: () => ({ left: 240, top: 0, bottom: 100, width: 200, height: 100 }) },
+    '.canvas-node-card[data-id="T3"]': { dataset: { band: '1', dir: 'rtl' }, getBoundingClientRect: () => ({ left: 240, top: 150, bottom: 250, width: 200, height: 100 }) },
+    '.canvas-node-card[data-id="T4"]': { dataset: { band: '1', dir: 'rtl' }, getBoundingClientRect: () => ({ left: 0, top: 150, bottom: 250, width: 200, height: 100 }) }
+  };
+  const { app } = fixture(null, new Map([['canvas-svg-layer', svg], ['canvas-stage', stage]]), { querySelector: selector => cards[selector] });
+  app.canvasLayout = { parentsMap: { T2: ['T1'], T3: ['T2'], T4: ['T3'] } };
+  app.canvasZoom = 1.0;
+  app.renderCanvasEdges();
+
+  // T1 -> T2: left-to-right horizontal (right-mid 200,50 -> left-mid 240,50)
+  assert.match(paths, /d="M 200 50 C 224 50, 216 50, 240 50" data-parent="T1" data-child="T2"/);
+  // T2 -> T3: right-side S-turn U-arc (right-mid 440,50 -> right-mid 440,200 with +32 swing)
+  assert.match(paths, /d="M 440 50 C 472 50, 472 200, 440 200" data-parent="T2" data-child="T3"/);
+  // T3 -> T4: right-to-left horizontal (left-mid 240,200 -> right-mid 200,200)
+  assert.match(paths, /d="M 240 200 C 216 200, 224 200, 200 200" data-parent="T3" data-child="T4"/);
+});
+
+test('serpentine and fan-out layout compute separate clusters and isolated pool on filtered tasks', () => {
+  const { app } = fixture(null);
+  const tasks = [
+    { id: 'A', title: 'A', status: 'Waiting' },
+    { id: 'B', title: 'B', status: 'Running' },
+    { id: 'C', title: 'C', status: 'Waiting' },
+    { id: 'D', title: 'D', status: 'Waiting' },
+    { id: 'E', title: 'E', status: 'Waiting' },
+    { id: 'ISO', title: 'Iso', status: 'Waiting' }
+  ];
+  const parentsMap = { B: ['A'], C: ['B'], D: ['C'], E: ['D'] };
+  const graph = app.computeCanvasGraphLayout(tasks, parentsMap, ['A', 'B', 'C', 'D', 'E', 'ISO']);
+  assert.equal(graph.clusters.length, 1);
+  assert.equal(graph.isolatedTasks.length, 1);
+  assert.equal(graph.isolatedTasks[0].id, 'ISO');
+
+  const serp = app.computeSerpentineCoords(graph.clusters[0], graph.validParents, { columnsPerRow: 3, cardWidth: 200, cardHeight: 100, gapX: 40, gapY: 40 });
+  const byId = Object.fromEntries(serp.nodes.map(n => [n.task.id, n]));
+  assert.equal(byId.C.dir, 'ltr');
+  assert.equal(byId.D.dir, 'rtl');
+  assert.equal(byId.D.colIndex, byId.C.colIndex);
+  assert.equal(byId.E.colIndex, 1);
+});
+
+test('initTheme syncs data-theme on both documentElement and body, and syncCanvasRenderedBounds prevents card bottom overflow', () => {
+  const rootAttrs = {};
+  const bodyAttrs = {};
+  const fakeCards = [
+    { dataset: { band: '0' }, style: { top: '0px', left: '0px' }, offsetTop: 0, offsetLeft: 0, offsetHeight: 152, offsetWidth: 256 },
+    { dataset: { band: '1' }, style: { top: '160px', left: '0px' }, offsetTop: 160, offsetLeft: 0, offsetHeight: 150, offsetWidth: 256 }
+  ];
+  const fakeBoard = {
+    style: { width: '256px', height: '128px' },
+    querySelectorAll: () => fakeCards
+  };
+  const { app } = fixture(null, new Map(), {
+    documentElement: { setAttribute: (k, v) => { rootAttrs[k] = v; } },
+    body: { setAttribute: (k, v) => { bodyAttrs[k] = v; } },
+    querySelectorAll: selector => selector === '#canvas-nodes-container .canvas-cluster-board' ? [fakeBoard] : [],
+    querySelector: () => null
+  });
+  app.darkMode = true;
+  app.initTheme();
+  assert.equal(rootAttrs['data-theme'], 'dark');
+  assert.equal(bodyAttrs['data-theme'], 'dark');
+
+  app.syncCanvasRenderedBounds();
+  // Band 1 pushed down to >= 152 + 42 = 194, plus its offsetHeight 150 => board height >= 344
+  assert.equal(fakeCards[1].style.top, '194px');
+  assert.equal(fakeBoard.style.height, '344px');
+});

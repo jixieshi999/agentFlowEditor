@@ -4,6 +4,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { safeExec } from './safe-exec.js';
 import { buildProxyEnv } from './settings-store.js';
+import { readCodexModels } from './codex-models.js';
 
 /**
  * 默认首批 Agent 注册表（配置驱动）
@@ -647,77 +648,7 @@ export class AgentRegistryService {
       } catch {}
     }
 
-    // 如果是 codex，动态扫描本地 ~/.codex/config.toml 及 model_catalog_json / cc-switch-model-catalog.json 等模型目录
-    if (agent.id === 'codex') {
-      const models = [];
-      try {
-        const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
-        const configPath = path.join(codexHome, 'config.toml');
-        let configuredModel = null;
-        let modelCatalogFile = null;
-
-        if (fs.existsSync(configPath)) {
-          const content = fs.readFileSync(configPath, 'utf8');
-          const modelMatch = content.match(/^model\s*=\s*["']([^"']+)["']/m);
-          if (modelMatch && modelMatch[1]) {
-            configuredModel = modelMatch[1].trim();
-          }
-          const catalogMatch = content.match(/^model_catalog_json\s*=\s*["']([^"']+)["']/m);
-          if (catalogMatch && catalogMatch[1]) {
-            modelCatalogFile = catalogMatch[1].trim();
-          }
-        }
-
-        if (configuredModel) {
-          models.push({ id: configuredModel, label: configuredModel });
-        }
-
-        const candidateFiles = [];
-        if (modelCatalogFile) {
-          candidateFiles.push(path.isAbsolute(modelCatalogFile) ? modelCatalogFile : path.join(codexHome, modelCatalogFile));
-        }
-        candidateFiles.push(
-          path.join(codexHome, 'cc-switch-model-catalog.json'),
-          path.join(codexHome, 'models_cache.json'),
-          path.join(codexHome, 'models.json')
-        );
-
-        const checkedFiles = new Set();
-        for (const file of candidateFiles) {
-          if (checkedFiles.has(file)) continue;
-          checkedFiles.add(file);
-          if (!fs.existsSync(file)) continue;
-          try {
-            const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-            const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.models) ? parsed.models : []);
-            for (const item of list) {
-              if (!item || typeof item !== 'object') continue;
-              if (item.visibility === 'hidden' || item.slug?.includes('auto-review')) continue;
-              const id = (item.slug || item.id || item.model || item.name || '').trim();
-              if (!id) continue;
-              const label = (item.display_name || item.name || item.description || id).trim();
-              if (!models.some(m => m.id === id)) {
-                models.push({ id, label: label || id });
-              }
-            }
-          } catch {}
-        }
-      } catch {}
-
-      // 内置兜底模型（若未出现则追加）
-      const defaultCodex = [
-        { id: 'gpt-6.1-sol', label: 'GPT-6.1 Sol' },
-        { id: 'o3', label: 'o3' },
-        { id: 'o4-mini', label: 'o4-mini' }
-      ];
-      for (const def of defaultCodex) {
-        if (!models.some(m => m.id === def.id)) {
-          models.push(def);
-        }
-      }
-
-      if (models.length > 0) return models;
-    }
+    if (agent.id === 'codex') return readCodexModels();
 
     // 默认内置建议模型列表
     if (agent.id === 'antigravity' || agentId === 'agy') {

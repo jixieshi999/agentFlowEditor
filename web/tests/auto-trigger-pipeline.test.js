@@ -547,4 +547,84 @@ describe('Auto-Trigger Pipeline & Command Writer Tests', () => {
     assert.ok(executedArgs.includes('--effort'));
     assert.equal(executedArgs[executedArgs.indexOf('--effort') + 1], 'low');
   });
+
+  test('TaskMonitor.executeRun: rebuilds command for overridden agent when command.txt targets another CLI', async () => {
+    let executedCmd = null;
+    let executedArgs = null;
+    const mockSafeExec = async (cmd, args) => {
+      executedCmd = cmd;
+      executedArgs = args;
+      return { exitCode: 0, stdout: 'DONE', stderr: '' };
+    };
+
+    const settings = {
+      workDirectory: tmpDir,
+      taskSubdirectory: 'tasks',
+      defaultAgent: 'antigravity',
+      agentDefaults: {
+        antigravity: { model: 'gemini-3.8-flash-high', effort: 'high', permission: 'ask' },
+        codex: { model: 'gpt-6.1-sol', effort: null, permission: 'ask' }
+      }
+    };
+
+    const mockTaskExecStore = {
+      get: () => ({
+        agent: 'codex',
+        model: 'gpt-6.2-sol',
+        effort: 'max',
+        permission: 'auto'
+      })
+    };
+
+    const monitor = new TaskMonitor(
+      () => settings,
+      null,
+      () => [],
+      null,
+      { safeExecFn: mockSafeExec, taskExecStore: mockTaskExecStore }
+    );
+
+    const tasksDir = path.join(tmpDir, 'tasks');
+    fs.mkdirSync(tasksDir, { recursive: true });
+
+    const card = {
+      schema: 1,
+      id: 'task-switch-exec-01',
+      title: '切换 Agent 防错测试',
+      source: 'agy',
+      agent: 'antigravity',
+      totalStages: 1,
+      doneMarker: 'DONE-task-switch-exec-01',
+      taskDoc: 'tasks/task-switch-exec-01.task.md',
+      feedbackDoc: 'tasks/task-switch-exec-01.feedback.md'
+    };
+    fs.writeFileSync(path.join(tasksDir, 'task-switch-exec-01.json'), JSON.stringify(card), 'utf8');
+    fs.writeFileSync(path.join(tasksDir, 'task-switch-exec-01.task.md'), '# Task Doc', 'utf8');
+
+    const customPrompt = '先读取 AGENT_TASK_INPUT 再执行任务单 tasks/task-switch-exec-01.task.md';
+    fs.writeFileSync(path.join(tasksDir, 'task-switch-exec-01.command.txt'), [
+      '【命令】',
+      `agy --print "${customPrompt}"`,
+      '',
+      '【前置条件】',
+      `- 工作目录: ${tmpDir}`,
+      '',
+      '【返回值】',
+      '待执行结束后补充',
+      ''
+    ].join('\n'), 'utf8');
+
+    await monitor.refresh();
+    const run = monitor.runs.enqueue(tmpDir, 'task-switch-exec-01', { fingerprint: 'fp-switch' });
+    run.attempt = 1;
+    run.attempts = [{ attempt: 1 }];
+    await monitor.executeRun(run, {});
+
+    assert.equal(executedCmd, 'codex');
+    assert.equal(executedArgs[0], 'exec');
+    assert.ok(executedArgs.includes('-m'));
+    assert.equal(executedArgs[executedArgs.indexOf('-m') + 1], 'gpt-6.2-sol');
+    assert.ok(!executedArgs.includes('--effort'));
+    assert.equal(executedArgs.at(-1), customPrompt);
+  });
 });

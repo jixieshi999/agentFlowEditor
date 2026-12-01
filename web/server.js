@@ -6,6 +6,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { SettingsStore, buildProxyEnv, formatProxyCommandLine } from './lib/settings-store.js';
 import { TaskNotifier } from './lib/notifier.js';
 import { TaskMonitor } from './lib/task-monitor.js';
+import {
+  assertExecWritePath, buildPresetCommand, ExecSyncError, getPresetPrompt, saveTaskExecutionSettings, syncTaskCommand, taskCommandPath
+} from './lib/task-exec-sync.js';
 import { pickDirectoryDialog } from './lib/folder-picker.js';
 import { listDirectoryFolders } from './lib/directory-browser.js';
 import { ChainStore, normalizeChains } from './lib/chain-store.js';
@@ -14,7 +17,7 @@ import { TaskExecStore } from './lib/task-exec-store.js';
 import { LayoutStore } from './lib/layout-store.js';
 import { TemplateStore, validateTaskId, assertSafePathInside } from './lib/template-store.js';
 import { TagStore } from './lib/tag-store.js';
-import { writeTaskCommandFile, readTaskCommandFile } from './lib/command-writer.js';
+import { writeTaskCommandFile, readTaskCommandAt } from './lib/command-writer.js';
 import { ChatStore } from './lib/chat-store.js';
 import { ChatService } from './lib/chat-service.js';
 import { safeExec } from './lib/safe-exec.js';
@@ -23,7 +26,9 @@ import { TaskContractStore } from './lib/task-contract-store.js';
 import {
   wouldCreateCycle,
   computeHierarchicalLayers,
-  mergeLayout
+  computeConnectedComponents,
+  mergeLayout,
+  pruneLayoutPositions
 } from './lib/canvas-layout.js';
 import {
   buildCommand,
@@ -32,7 +37,10 @@ import {
   EFFORT_LEVELS,
   PERMISSION_LEVELS,
   AGENT_PARAM_MAPPINGS,
-  getAgentParamMapping
+  getAgentParamMapping,
+  normalizeAgentId,
+  getAgentCustomPath,
+  sanitizeSettingsForAgent
 } from './lib/agent-params.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -528,6 +536,7 @@ export function createServer(options = {}) {
       } catch {}
     }
 
+    const stored = readTaskCommandAt(commandPath);
     res.json({
       task,
       taskDocContent,
@@ -535,11 +544,12 @@ export function createServer(options = {}) {
       commandContent,
       commandPath,
       runs: monitor.runs.history(currentSettings.workDirectory, task.id),
-      execSettings: getTaskExecDetails(task)
+      presetCommandLine: stored?.commandLineText ?? null,
+      execSettings: getTaskExecDetails(task, stored)
     });
   });
 
-  function getTaskExecDetails(task) {
+  function getTaskExecDetails(task, stored = task?.cardPath ? readTaskCommandAt(taskCommandPath(task.cardPath, task.id)) : null) {
     if (!task) return null;
     const overrides = taskExecStore.get(currentSettings.workDirectory, task.id);
     const resolved = resolveEffectiveSettings({
@@ -549,7 +559,20 @@ export function createServer(options = {}) {
     });
 
     const agentId = resolved.agent.value;
-    const effectiveValues = resolved.effectiveValues;
+    const sanitized = sanitizeSettingsForAgent(agentId, resolved.effectiveValues);
+    const sanitizedResolved = {
+      ...resolved,
+      model: sanitized.model ? resolved.model : { value: null, source: 'none' },
+      effort: sanitized.effort ? resolved.effort : { value: null, source: 'none' },
+      permission: sanitized.permission ? resolved.permission : { value: null, source: 'none' },
+      effectiveValues: {
+        agent: agentId,
+        model: sanitized.model,
+        effort: sanitized.effort,
+        permission: sanitized.permission
+      }
+    };
+    const effectiveValues = sanitizedResolved.effectiveValues;
     const isAutoRisk = effectiveValues.permission === 'auto';
 
     let preview = {
@@ -560,12 +583,16 @@ export function createServer(options = {}) {
     };
 
     try {
-      const customPath = currentSettings.agentCustomPaths?.[agentId] || null;
-      const b = buildCommand({ id: agentId, customPath }, effectiveValues, '执行当前任务');
+      const customPath = getAgentCustomPath(currentSettings, agentId);
+      const prompt = stored?.settingsSynced ? getPresetPrompt(stored, currentSettings) : '执行当前任务';
+      const built = stored?.settingsSynced
+        ? buildPresetCommand(agentId, effectiveValues, prompt, currentSettings)
+        : buildCommand({ id: agentId, customPath }, effectiveValues, prompt);
       preview = {
-        command: b.command,
-        args: b.args,
-        commandLineText: argsToCommandLineText(b.command, b.args),
+        command: built.command,
+        args: built.args,
+        prompt,
+        commandLineText: argsToCommandLineText(built.command, built.args),
         error: null
       };
     } catch (err) {
@@ -578,7 +605,7 @@ export function createServer(options = {}) {
     }
 
     return {
-      resolved,
+      resolved: sanitizedResolved,
       overrides,
       effectiveValues,
       isAutoRisk,
@@ -664,59 +691,64 @@ export function createServer(options = {}) {
     res.json({ success: true, ...details });
   });
 
-  // POST /api/tasks/:id/exec-settings - 保存任务单次执行设置覆盖（需口令鉴权）
-  app.post('/api/tasks/:id/exec-settings', requireAuth, (req, res) => {
-    try {
-      const id = req.params.id;
-      const snapshot = monitor.currentSnapshot;
-      const task = snapshot?.tasks?.find(t => t.id === id);
-      if (!task) {
-        return res.status(404).json({ error: '任务不存在' });
-      }
+  function sendExecSyncError(res, err) {
+    return res.status(err.status || 400).json({ success: false, error: err.message, ...(err.sync ? { sync: err.sync } : {}) });
+  }
 
-      const body = req.body || {};
-      const saved = taskExecStore.save(currentSettings.workDirectory, id, body);
-      const details = getTaskExecDetails(task);
-      res.json({ success: true, settings: saved, ...details });
+  async function readBackExecSettings(task, workDirectory, updated = null) {
+    let snapshot;
+    try {
+      snapshot = await monitor.refreshExecSettings(task, updated, workDirectory);
+    } catch {
+      throw new ExecSyncError('文件已写入，但任务快照刷新失败，请刷新后检查卡片与命令', 500, updated?.sync);
+    }
+    const fresh = snapshot?.tasks?.find(item => item.id === task.id);
+    if (!fresh) throw new ExecSyncError('文件已写入，但工作目录或任务已变化，请重新打开详情', 409, updated?.sync);
+    const commandPath = taskCommandPath(fresh.cardPath, fresh.id);
+    const stored = readTaskCommandAt(commandPath);
+    return { task: fresh, snapshot, commandPath, commandContent: stored?.raw ?? null,
+      presetCommandLine: stored?.commandLineText ?? null,
+      ...getTaskExecDetails(fresh, stored) };
+  }
+
+  // A save reconciles the actual card and command even if this override already existed.
+  app.post('/api/tasks/:id/exec-settings', requireAuth, async (req, res) => {
+    try {
+      const task = monitor.currentSnapshot?.tasks?.find(item => item.id === req.params.id && item.cardPath && item.status !== 'Invalid');
+      if (!task) return res.status(404).json({ error: '任务不存在或卡片已失效' });
+      const workDirectory = currentSettings.workDirectory;
+      const updated = saveTaskExecutionSettings({ task, settings: currentSettings, request: req.body || {}, store: taskExecStore });
+      const fresh = await readBackExecSettings(task, workDirectory, updated);
+      res.json({ success: true, settings: updated.saved, sync: updated.sync,
+        syncedCard: updated.sync.card === 'updated', syncedCommand: updated.sync.command === 'updated', ...fresh });
     } catch (err) {
-      res.status(400).json({ error: err.message || '保存执行设置失败' });
+      sendExecSyncError(res, err);
     }
   });
 
-  // DELETE /api/tasks/:id/exec-settings - 清除任务单次执行设置覆盖（需口令鉴权）
-  app.delete('/api/tasks/:id/exec-settings', requireAuth, (req, res) => {
+  // Reset only the override. The reconciled card and preset are left in place.
+  app.delete('/api/tasks/:id/exec-settings', requireAuth, async (req, res) => {
     try {
-      const id = req.params.id;
-      const snapshot = monitor.currentSnapshot;
-      const task = snapshot?.tasks?.find(t => t.id === id);
-      if (!task) {
-        return res.status(404).json({ error: '任务不存在' });
-      }
-
-      taskExecStore.delete(currentSettings.workDirectory, id);
-      const details = getTaskExecDetails(task);
-      res.json({ success: true, message: '已重置单次执行覆盖', ...details });
+      const task = monitor.currentSnapshot?.tasks?.find(item => item.id === req.params.id && item.cardPath && item.status !== 'Invalid');
+      if (!task) return res.status(404).json({ error: '任务不存在或卡片已失效' });
+      const workDirectory = currentSettings.workDirectory;
+      assertExecWritePath(workDirectory, taskExecStore.getPath(workDirectory), { stateFile: true });
+      taskExecStore.delete(workDirectory, task.id);
+      res.json({ success: true, ...await readBackExecSettings(task, workDirectory) });
     } catch (err) {
-      res.status(400).json({ error: err.message || '重置执行设置失败' });
+      sendExecSyncError(res, err);
     }
   });
 
-  // GET /api/tasks/:id/command - 读取任务的 <taskId>.command.txt 命令文件内容
   app.get('/api/tasks/:id/command', (req, res) => {
-    try {
-      const id = req.params.id;
-      const cmdData = readTaskCommandFile(currentSettings.workDirectory, id, currentSettings.taskSubdirectory || 'tasks');
-      if (!cmdData) {
-        return res.status(404).json({ error: `任务 "${id}" 尚未生成 command.txt 文件` });
-      }
-      res.json({ success: true, taskId: id, ...cmdData });
-    } catch (err) {
-      res.status(500).json({ error: err.message || '读取任务命令文件失败' });
-    }
+    const task = monitor.currentSnapshot?.tasks?.find(item => item.id === req.params.id && item.cardPath);
+    const cmdData = task ? readTaskCommandAt(taskCommandPath(task.cardPath, task.id)) : null;
+    if (!cmdData) return res.status(404).json({ error: '未找到可读取的预置命令文件' });
+    res.json({ success: true, taskId: task.id, ...cmdData });
   });
 
   // POST /api/tasks/:id/command - 生成或更新 <taskId>.command.txt 命令文件（需口令鉴权）
-  app.post('/api/tasks/:id/command', requireAuth, (req, res) => {
+  app.post('/api/tasks/:id/command', requireAuth, async (req, res) => {
     try {
       const id = req.params.id;
       const snapshot = monitor.currentSnapshot;
@@ -731,9 +763,19 @@ export function createServer(options = {}) {
 
       const details = getTaskExecDetails(task);
       const effective = details.effectiveValues || {};
+      if (!task.cardPath) return res.status(404).json({ error: '任务不存在或卡片已失效' });
+      assertExecWritePath(currentSettings.workDirectory, taskCommandPath(task.cardPath, id));
+      if (!customCmd) {
+        const workDirectory = currentSettings.workDirectory;
+        const updated = syncTaskCommand(task, currentSettings, effective);
+        const fresh = await readBackExecSettings(task, workDirectory, updated);
+        return res.json({ success: true, taskId: id, sync: updated.sync, filePath: fresh.commandPath,
+          commandLineText: fresh.presetCommandLine, executable: fresh.preview.command, args: fresh.preview.args,
+          autoTrigger: readTaskCommandAt(fresh.commandPath)?.autoTrigger ?? false, ...fresh });
+      }
 
       const saved = writeTaskCommandFile(currentSettings.workDirectory, id, {
-        taskSubdirectory: currentSettings.taskSubdirectory || 'tasks',
+        taskSubdirectory: path.relative(currentSettings.workDirectory, path.dirname(task.cardPath)),
         commandLineText: customCmd,
         agent: effective.agent || task.agent || 'agy',
         model: effective.model || task.model,
@@ -749,7 +791,7 @@ export function createServer(options = {}) {
 
       res.json({ success: true, taskId: id, ...saved });
     } catch (err) {
-      res.status(400).json({ error: err.message || '生成任务命令文件失败' });
+      sendExecSyncError(res, err);
     }
   });
 
@@ -808,6 +850,28 @@ export function createServer(options = {}) {
     }
   });
 
+  const buildLayoutResponse = (savedLayout) => {
+    const tasks = monitor.currentSnapshot?.tasks || [];
+    const merged = mergeLayout(tasks, { ...savedLayout, parents: monitor.graph.parentsMap });
+    const computed = computeHierarchicalLayers(merged.tasks, merged.parentsMap, merged.order);
+    const grouped = computeConnectedComponents(merged.tasks, merged.parentsMap, merged.order);
+    const positions = pruneLayoutPositions(tasks, savedLayout?.positions);
+
+    return {
+      success: true,
+      workDirectory: currentSettings.workDirectory,
+      layout: savedLayout,
+      layers: computed.layers,
+      layerOfTask: computed.layerOfTask,
+      clusters: grouped.clusters,
+      isolatedTasks: grouped.isolatedTasks,
+      parentsMap: merged.parentsMap,
+      order: merged.order,
+      positions,
+      layoutMode: savedLayout?.layoutMode || null
+    };
+  };
+
   // GET /api/layout - 获取当前工作目录的编排画布数据（只读）
   app.get('/api/layout', async (req, res) => {
     try {
@@ -815,19 +879,7 @@ export function createServer(options = {}) {
         await monitor.refresh();
       }
       const savedLayout = layoutStore.load(currentSettings.workDirectory);
-      const tasks = monitor.currentSnapshot?.tasks || [];
-      const merged = mergeLayout(tasks, { ...savedLayout, parents: monitor.graph.parentsMap });
-      const computed = computeHierarchicalLayers(merged.tasks, merged.parentsMap, merged.order);
-
-      res.json({
-        success: true,
-        workDirectory: currentSettings.workDirectory,
-        layout: savedLayout,
-        layers: computed.layers,
-        layerOfTask: computed.layerOfTask,
-        parentsMap: merged.parentsMap,
-        order: merged.order
-      });
+      res.json(buildLayoutResponse(savedLayout));
     } catch (err) {
       res.status(500).json({ error: err.message || '获取编排画布失败' });
     }
@@ -841,19 +893,7 @@ export function createServer(options = {}) {
       assertAcyclicGraph(buildTaskGraph([...monitor.entries.values()].filter(e => e.card).map(e => e.card), chainStore.load(currentSettings.workDirectory), candidate));
       const saved = layoutStore.save(currentSettings.workDirectory, candidate);
       await monitor.refresh();
-      const tasks = monitor.currentSnapshot?.tasks || [];
-      const merged = mergeLayout(tasks, { ...saved, parents: monitor.graph.parentsMap });
-      const computed = computeHierarchicalLayers(merged.tasks, merged.parentsMap, merged.order);
-
-      res.json({
-        success: true,
-        workDirectory: currentSettings.workDirectory,
-        layout: saved,
-        layers: computed.layers,
-        layerOfTask: computed.layerOfTask,
-        parentsMap: merged.parentsMap,
-        order: merged.order
-      });
+      res.json(buildLayoutResponse(saved));
     } catch (err) {
       res.status(400).json({ error: err.message || '保存编排布局失败' });
     }
@@ -1086,7 +1126,7 @@ export function createServer(options = {}) {
       const card = chatService.createCardFromChat(currentSettings.workDirectory, req.params.id, content, {
         agent: resolved.effectiveValues.agent,
         model: explicitModel,
-        effort: resolved.effectiveValues.effort,
+        effort: effort === null ? null : resolved.effectiveValues.effort,
         permission: resolved.effectiveValues.permission,
         autoTrigger: false
       });
@@ -1671,8 +1711,8 @@ export function createServer(options = {}) {
     });
   });
 
-  async function close() {
-    monitor.stop();
+  async function close(closeOptions = {}) {
+    monitor.stop({ preserveDetached: closeOptions.preserveDetached !== false });
     for (const client of sseClients) {
       try { client.end(); } catch {}
     }

@@ -4,9 +4,13 @@ import crypto from 'node:crypto';
 
 export function writeJsonAtomic(filePath, value) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  writeFileAtomic(filePath, JSON.stringify(value, null, 2));
+}
+
+export function writeFileAtomic(filePath, contents, mode) {
   const temporary = `${filePath}.${crypto.randomUUID()}.tmp`;
   try {
-    fs.writeFileSync(temporary, JSON.stringify(value, null, 2), 'utf8');
+    fs.writeFileSync(temporary, contents, { encoding: 'utf8', flag: 'wx', mode });
     for (let attempt = 0; ; attempt++) {
       try { fs.renameSync(temporary, filePath); break; }
       catch (error) {

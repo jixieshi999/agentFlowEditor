@@ -264,27 +264,35 @@ describe('E2E HTTP & SSE Integration Tests', () => {
     assert.ok(!removeData.directories.some(d => d.path === path.resolve(missingDir)));
   });
 
-  test('Mobile viewport responsiveness: view-switch buttons (Card/List/Canvas tabs) remain visible and styled', () => {
+  test('Mobile viewport responsiveness: merged table/flow mode buttons remain visible and styled', () => {
     const htmlPath = path.resolve(__dirname, '../public/index.html');
     const cssPath = path.resolve(__dirname, '../public/css/style.css');
 
     const html = fs.readFileSync(htmlPath, 'utf8');
     const css = fs.readFileSync(cssPath, 'utf8');
 
-    // 1. Verify HTML contains the 3 tabs inside view-switch
-    assert.match(html, /class="view-switch"/);
-    assert.match(html, /data-view="grid"[^>]*>▦ 卡片/);
-    assert.match(html, /data-view="table"[^>]*>☰ 列表/);
-    assert.match(html, /data-view="canvas"[^>]*>🗺️ 编排/);
+    // 1. Verify old 3-tab view-switch is removed and table mode is merged to the left of serpentine/fan inside canvas-mode-switch
+    assert.doesNotMatch(html, /class="view-switch"/);
+    assert.doesNotMatch(html, /data-view="grid"/);
+    assert.doesNotMatch(html, /data-view="canvas"/);
+    assert.match(html, /class="canvas-mode-switch"/);
+
+    const tableIdx = html.indexOf('data-layout-mode="table"');
+    const serpIdx = html.indexOf('data-layout-mode="serpentine"');
+    const fanIdx = html.indexOf('data-layout-mode="fan"');
+    assert.ok(tableIdx > 0 && serpIdx > tableIdx && fanIdx > serpIdx, 'table mode button must appear to the left of serpentine and fan tabs');
+    assert.match(html, /data-layout-mode="table"[^>]*>☰ 列表/);
+    assert.match(html, /data-layout-mode="serpentine"[^>]*>〰️ S形/);
+    assert.match(html, /data-layout-mode="fan"[^>]*>🌿 扇形/);
 
     // 2. Extract @media (max-width: 768px) block from style.css
     const mediaBlockMatch = css.match(/@media\s*\(\s*max-width:\s*768px\s*\)\s*\{([\s\S]*?)\n\}/);
     assert.ok(mediaBlockMatch, 'Mobile media query block must exist');
     const mediaCss = mediaBlockMatch[1];
 
-    // 3. Ensure view-switch is NOT hidden on mobile
-    assert.doesNotMatch(mediaCss, /\.view-switch\s*\{[^}]*display:\s*none/s, '.view-switch must not be hidden on mobile screens');
-    assert.match(mediaCss, /\.view-switch\s*\{[^}]*display:\s*inline-flex/s, '.view-switch must be explicitly visible on mobile');
+    // 3. Ensure canvas-mode-switch is NOT hidden on mobile
+    assert.doesNotMatch(mediaCss, /\.canvas-mode-switch\s*\{[^}]*display:\s*none/s, '.canvas-mode-switch must not be hidden on mobile screens');
+    assert.match(mediaCss, /\.canvas-mode-switch\s*\{[^}]*display:\s*inline-flex/s, '.canvas-mode-switch must be explicitly visible on mobile');
 
     // 4. Ensure table-container is not display: none on mobile
     assert.doesNotMatch(mediaCss, /\.table-container\s*\{[^}]*display:\s*none/s, '.table-container must not be hidden on mobile');

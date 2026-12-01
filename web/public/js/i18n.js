@@ -25,10 +25,16 @@ export const translations = {
     'btn.tagManageTitle': '管理所有标签',
     'btn.chains': '🔗 串联',
     'btn.chainsTitle': '配置任务串联',
-    'btn.openChat': '💬 对话',
-    'btn.openChatTitle': '打开 Agent 对话面板',
     'btn.settings': '⚙️ 设置',
     'btn.settingsTitle': '系统设置',
+    'workspace.tabsAria': '工作区切换',
+    'workspace.tabTasks': '任务卡片',
+    'workspace.tabTasksTitle': '切换到任务卡片与编排工作区',
+    'workspace.tabChat': '聊天',
+    'workspace.tabChatTitle': '切换到 Agent 对话工作区',
+    'workspace.chatRunning': '进行中',
+    'workspace.tasksRunningTitle': '运行中任务：{n}',
+    'workspace.tasksActiveTitle': '当前活跃任务：{n}',
     'conn.connecting': '连接中...',
     'conn.connected': '实时已连接',
     'conn.disconnected': '连接已断开',
@@ -104,7 +110,21 @@ export const translations = {
 
     // Canvas
     'canvas.title': '🗺️ 任务编排画布',
-    'canvas.hint': '将 A 拖到 B 上，A 成为 B 的下级；按住 Alt/Shift 拖动调整顺序',
+    'canvas.hint': '拖 A 到 B 建立上下级，或点端口连线；滚轮平移，Ctrl+滚轮缩放',
+    'canvas.hintTable': '列表视图展示任务状态、进度、时间与操作，可勾选后启动、定时或保存为模板',
+    'canvas.hintFreeform': '拖动卡片自由摆放位置；点击卡片🔗连线端口建立上下级',
+    'canvas.modeSerpentine': '〰️ S形',
+    'canvas.modeSerpentineTitle': 'S形折返紧凑排列已连接链路，无需拖屏即可全览',
+    'canvas.modeFan': '🌿 扇形',
+    'canvas.modeFanTitle': '左父右子扇形展开，直观查看一对多分支',
+    'canvas.modeLayered': '⇶ 层级',
+    'canvas.modeLayeredTitle': '按拓扑层级从上到下排列',
+    'canvas.modeFreeform': '✋ 自由',
+    'canvas.modeFreeformTitle': '自由拖动卡片位置并记忆坐标，通过连接端口建立连线',
+    'canvas.compact': '⊡ 精简',
+    'canvas.compactTitle': '精简卡片只展示状态、ID与标题，一屏容纳更多节点',
+    'canvas.autoArrange': '✨ 一键整理',
+    'canvas.autoArrangeTitle': '将自由画布节点一键整理为整齐的S形排布',
     'canvas.selectedCount': '已选 {n} 项',
     'canvas.selectAll': '全选',
     'canvas.selectAllTitle': '选中当前画布上所有卡片',
@@ -173,7 +193,7 @@ export const translations = {
 
     // Empty State
     'empty.title': '当前暂无匹配的任务',
-    'empty.hint': '工作目录下没有符合筛选条件的任务卡片。可通过右上方设置修改工作目录或创建新卡片。',
+    'empty.hint': '工作目录下没有符合筛选条件的任务卡片。可通过左侧边栏切换工作目录，或在聊天工作区创建新卡片。',
 
     // Modals Common
     'modal.cancel': '取消',
@@ -318,8 +338,9 @@ export const translations = {
     'settings.btnSave': '保存设置',
     'settings.saveSuccess': '设置已成功保存',
 
-    // Chat Drawer
-    'chat.drawerAria': 'Agent 对话',
+    // Chat Workspace Panel
+    'chat.panelAria': 'Agent 对话工作区',
+    'chat.workdirLabel': '当前工作目录',
     'chat.newChatTitle': '新对话',
     'chat.unboundSession': '未绑定会话',
     'chat.btnNew': '＋ 新对话',
@@ -431,10 +452,16 @@ export const translations = {
     'btn.tagManageTitle': 'Manage All Tags',
     'btn.chains': '🔗 Chains',
     'btn.chainsTitle': 'Configure Task Chains',
-    'btn.openChat': '💬 Chat',
-    'btn.openChatTitle': 'Open Agent Chat Panel',
     'btn.settings': '⚙️ Settings',
     'btn.settingsTitle': 'System Settings',
+    'workspace.tabsAria': 'Workspace Views',
+    'workspace.tabTasks': 'Task Cards',
+    'workspace.tabTasksTitle': 'Switch to task cards and orchestration workspace',
+    'workspace.tabChat': 'Chat',
+    'workspace.tabChatTitle': 'Switch to Agent chat workspace',
+    'workspace.chatRunning': 'Running',
+    'workspace.tasksRunningTitle': 'Running tasks: {n}',
+    'workspace.tasksActiveTitle': 'Active tasks: {n}',
     'conn.connecting': 'Connecting...',
     'conn.connected': 'Live Connected',
     'conn.disconnected': 'Disconnected',
@@ -510,7 +537,21 @@ export const translations = {
 
     // Canvas
     'canvas.title': '🗺️ Task Flow Canvas',
-    'canvas.hint': 'Drag A onto B to make A child of B; Alt/Shift drag to reorder',
+    'canvas.hint': 'Drag A onto B to link, or use link ports; Wheel to pan, Ctrl+Wheel to zoom',
+    'canvas.hintTable': 'Table view displays task status, progress, timestamps and actions; select rows to start, schedule or save template',
+    'canvas.hintFreeform': 'Drag cards anywhere to arrange; click 🔗 link ports to connect tasks',
+    'canvas.modeSerpentine': '〰️ S-Flow',
+    'canvas.modeSerpentineTitle': 'Serpentine compact flow for connected chains without panning',
+    'canvas.modeFan': '🌿 Fan',
+    'canvas.modeFanTitle': 'Left-to-right fan-out tree for branching workflows',
+    'canvas.modeLayered': '⇶ Layered',
+    'canvas.modeLayeredTitle': 'Traditional top-to-bottom topological layers',
+    'canvas.modeFreeform': '✋ Free',
+    'canvas.modeFreeformTitle': 'Drag cards freely to custom positions and link via ports',
+    'canvas.compact': '⊡ Compact',
+    'canvas.compactTitle': 'Compact cards to fit more nodes on screen',
+    'canvas.autoArrange': '✨ Arrange',
+    'canvas.autoArrangeTitle': 'Auto-arrange freeform nodes into clean S-flow layout',
     'canvas.selectedCount': '{n} selected',
     'canvas.selectAll': 'Select All',
     'canvas.selectAllTitle': 'Select all cards on canvas',
@@ -579,7 +620,7 @@ export const translations = {
 
     // Empty State
     'empty.title': 'No matching tasks found',
-    'empty.hint': 'No task cards match current filters in this workspace. Modify directory in settings or create cards.',
+    'empty.hint': 'No task cards match current filters in this workspace. Switch directory in the left sidebar or create cards in Chat.',
 
     // Modals Common
     'modal.cancel': 'Cancel',
@@ -724,8 +765,9 @@ export const translations = {
     'settings.btnSave': 'Save Settings',
     'settings.saveSuccess': 'Settings saved successfully',
 
-    // Chat Drawer
-    'chat.drawerAria': 'Agent Chat',
+    // Chat Workspace Panel
+    'chat.panelAria': 'Agent Chat Workspace',
+    'chat.workdirLabel': 'Workspace',
     'chat.newChatTitle': 'New Chat',
     'chat.unboundSession': 'Unbound session',
     'chat.btnNew': '＋ New Chat',

@@ -180,6 +180,26 @@ describe('ChatService Mock Execution & Concurrency Unit Tests', () => {
     assert.equal(chatAfter.meta.cliSessionId, 'agy-sess-abcdef123');
   });
 
+  test('sendMessage drops the previous Ultra effort when switching to a model with default effort', async () => {
+    const meta = chatStore.create(tmpWorkDir, {
+      agent: 'codex', model: 'gpt-6.2-sol', effort: 'ultra'
+    });
+
+    await chatService.sendMessage(tmpWorkDir, meta.id, { content: 'Keep the session effort' });
+    assert.ok(mockExecCalls[0].args.includes('model_reasoning_effort=ultra'));
+
+    const result = await chatService.sendMessage(tmpWorkDir, meta.id, {
+      content: 'Use the new model default', model: 'o4-mini', effort: null,
+      generateCard: true, autoTrigger: false
+    });
+
+    assert.ok(mockExecCalls[1].args.includes('o4-mini'));
+    assert.equal(mockExecCalls[1].args.some(arg => arg.startsWith('model_reasoning_effort=')), false);
+    assert.equal(chatStore.get(tmpWorkDir, meta.id).meta.effort, null);
+    assert.equal(JSON.parse(fs.readFileSync(result.card.cardPath, 'utf8')).effort, undefined);
+    assert.doesNotMatch(fs.readFileSync(result.card.commandPath, 'utf8'), /model_reasoning_effort/);
+  });
+
   test('sendMessage: uses native resume when cliSessionId exists for agy', async () => {
     const meta = chatStore.create(tmpWorkDir, {
       agent: 'antigravity'
@@ -492,6 +512,28 @@ describe('Chat HTTP Endpoints Integration Tests', () => {
       headers: { 'x-access-token': testPassword }
     });
     assert.equal(delRes.status, 200);
+  });
+
+  test('POST /api/chats/:id/cards respects a cleared effort before sending the next message', async () => {
+    const headers = { 'Content-Type': 'application/json', 'x-access-token': testPassword };
+    const createRes = await fetch(`${baseUrl}/api/chats`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ agent: 'codex', model: 'gpt-6.2-sol', effort: 'ultra' })
+    });
+    const { chat } = await createRes.json();
+    assert.equal(chat.effort, 'ultra');
+
+    const cardRes = await fetch(`${baseUrl}/api/chats/${chat.id}/cards`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ content: 'Use the new model default', model: 'o4-mini', effort: null })
+    });
+    assert.equal(cardRes.status, 200);
+    const { card } = await cardRes.json();
+    const saved = JSON.parse(fs.readFileSync(card.cardPath, 'utf8'));
+    assert.equal(saved.model, 'o4-mini');
+    assert.equal(saved.effort, undefined);
+    assert.equal(saved.autoTrigger, false);
+    assert.doesNotMatch(fs.readFileSync(card.commandPath, 'utf8'), /model_reasoning_effort/);
   });
 
   test('POST /api/chats/:id/messages and /stop work with authentication', async () => {

@@ -55,6 +55,8 @@ export class LayoutStore {
       parents: normalized.parents,
       updatedAt: new Date().toISOString()
     };
+    if (normalized.positions) toWrite.positions = normalized.positions;
+    if (normalized.layoutMode) toWrite.layoutMode = normalized.layoutMode;
 
     fs.writeFileSync(filePath, JSON.stringify(toWrite, null, 2), 'utf8');
     return toWrite;
@@ -85,6 +87,31 @@ export class LayoutStore {
       }
     }
 
-    return { order, parents };
+    const result = { order, parents };
+
+    if (raw.positions && typeof raw.positions === 'object' && !Array.isArray(raw.positions)) {
+      const positions = {};
+      for (const [taskId, pos] of Object.entries(raw.positions)) {
+        const cleanId = String(taskId || '').trim();
+        if (!cleanId || !pos || typeof pos !== 'object') continue;
+        const x = Number(pos.x);
+        const y = Number(pos.y);
+        if (Number.isFinite(x) && Number.isFinite(y)) {
+          positions[cleanId] = { x: Math.round(x), y: Math.round(y) };
+        }
+      }
+      if (Object.keys(positions).length > 0) {
+        result.positions = positions;
+      }
+    }
+
+    if (typeof raw.layoutMode === 'string') {
+      const mode = raw.layoutMode.trim();
+      if (['serpentine', 'fan', 'layered', 'freeform'].includes(mode)) {
+        result.layoutMode = mode;
+      }
+    }
+
+    return result;
   }
 }

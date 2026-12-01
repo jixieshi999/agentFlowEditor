@@ -2,6 +2,12 @@ import { spawn, execFile } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { writeJsonAtomic } from './state-files.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const TASK_WORKER_SCRIPT = path.join(__dirname, 'task-worker.js');
 
 const DEFAULT_TIMEOUT_MS = 60000;
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024; // 1MB
@@ -310,16 +316,32 @@ export function resolveWindowsCommand(command, userArgs = [], safeEnv = {}) {
   return { executable: resolvedPath, finalArgs: userArgs, isCmdFallback: false };
 }
 
+export function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
 /**
  * Terminates process tree cleanly across platforms.
  */
-function killProcessTree(pid) {
-  if (!pid) return;
+export function killProcessTree(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return;
 
   if (process.platform === 'win32') {
+    const killKnownPid = () => {
+      try { process.kill(pid, 'SIGKILL'); } catch {}
+    };
     try {
-      execFile('taskkill', ['/pid', String(pid), '/T', '/F'], () => {});
-    } catch {}
+      execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true }, (error) => {
+        // Restricted Windows sessions can deny process-tree enumeration even for our own child.
+        if (error) killKnownPid();
+      });
+    } catch { killKnownPid(); }
   } else {
     try {
       process.kill(-pid, 'SIGKILL');
@@ -329,6 +351,198 @@ function killProcessTree(pid) {
       } catch {}
     }
   }
+}
+
+function readJsonSafe(filePath) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return null;
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function readLogOrFallback(logPath, fallbackText) {
+  try {
+    if (logPath && fs.existsSync(logPath)) {
+      return decodeBuffer(fs.readFileSync(logPath));
+    }
+  } catch {}
+  return fallbackText || '';
+}
+
+async function safeExecDetachedWorker(executable, finalArgs, safeEnv, options) {
+  const statusFile = options.statusFile;
+  if (!statusFile) {
+    throw new Error('detachedTask 模式需要指定 statusFile');
+  }
+
+  const configFile = `${statusFile}.config.json`;
+  const maxOutputBytes = options.maxOutputBytes || DEFAULT_MAX_OUTPUT_BYTES;
+  const timeoutMs = options.timeout !== undefined ? options.timeout : DEFAULT_TIMEOUT_MS;
+  const cwd = options.cwd || process.cwd();
+
+  writeJsonAtomic(configFile, {
+    executable,
+    args: finalArgs,
+    cwd,
+    env: safeEnv,
+    timeoutMs,
+    maxOutputBytes,
+    statusFile,
+    stdoutFile: options.stdoutFile || null,
+    stderrFile: options.stderrFile || null
+  });
+
+  let worker;
+  try {
+    worker = spawn(process.execPath, [TASK_WORKER_SCRIPT, configFile], {
+      cwd: os.tmpdir(),
+      env: buildSafeEnv(),
+      shell: false,
+      windowsHide: true,
+      detached: true,
+      stdio: 'ignore'
+    });
+    worker.unref();
+  } catch (err) {
+    try { if (fs.existsSync(configFile)) fs.unlinkSync(configFile); } catch {}
+    throw err;
+  }
+
+  const workerPid = worker.pid;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let spawnNotified = false;
+    let lastChildPid = null;
+    let timer = null;
+
+    const cleanup = () => {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+      options.signal?.removeEventListener('abort', onCancel);
+      options.detachSignal?.removeEventListener('abort', onDetach);
+    };
+
+    const onCancel = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (lastChildPid) killProcessTree(lastChildPid);
+      if (workerPid) killProcessTree(workerPid);
+      resolve({
+        stdout: readLogOrFallback(options.stdoutFile, ''),
+        stderr: readLogOrFallback(options.stderrFile, ''),
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        aborted: true,
+        truncated: false
+      });
+    };
+
+    const onDetach = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({
+        detached: true,
+        pid: lastChildPid || workerPid,
+        workerPid,
+        statusFile
+      });
+    };
+
+    options.signal?.addEventListener('abort', onCancel, { once: true });
+    options.detachSignal?.addEventListener('abort', onDetach, { once: true });
+
+    if (options.signal?.aborted) {
+      onCancel();
+      return;
+    }
+    if (options.detachSignal?.aborted) {
+      onDetach();
+      return;
+    }
+
+    const inspect = () => {
+      if (settled) return;
+      const status = readJsonSafe(statusFile);
+      if (status?.childPid) lastChildPid = status.childPid;
+
+      if (!spawnNotified && status && (status.childPid || status.state === 'exited')) {
+        spawnNotified = true;
+        try {
+          options.onSpawn?.({
+            pid: status.childPid || workerPid,
+            workerPid,
+            statusFile
+          });
+        } catch (err) {
+          onCancel();
+          reject(err);
+          return;
+        }
+      }
+
+      if (status?.state === 'exited') {
+        settled = true;
+        cleanup();
+        if (status.errorType === 'LaunchFailed') {
+          resolve({
+            stdout: '',
+            stderr: '',
+            exitCode: null,
+            signal: null,
+            errorType: 'LaunchFailed',
+            message: status.message,
+            timedOut: false,
+            aborted: Boolean(status.aborted),
+            truncated: false
+          });
+          return;
+        }
+        resolve({
+          stdout: readLogOrFallback(options.stdoutFile, status.stdout),
+          stderr: readLogOrFallback(options.stderrFile, status.stderr),
+          exitCode: status.exitCode ?? null,
+          signal: status.signal ?? null,
+          timedOut: Boolean(status.timedOut),
+          aborted: Boolean(status.aborted),
+          truncated: Boolean(status.truncated)
+        });
+        return;
+      }
+
+      if (workerPid && !isProcessAlive(workerPid)) {
+        const finalCheck = readJsonSafe(statusFile);
+        if (finalCheck?.state === 'exited') {
+          inspect();
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve({
+          stdout: readLogOrFallback(options.stdoutFile, ''),
+          stderr: readLogOrFallback(options.stderrFile, ''),
+          exitCode: null,
+          signal: null,
+          errorType: 'LaunchFailed',
+          message: '后台任务工作进程意外退出',
+          timedOut: false,
+          aborted: false,
+          truncated: false
+        });
+      }
+    };
+
+    timer = setInterval(inspect, 80);
+    timer.unref?.();
+    inspect();
+  });
 }
 
 /**
@@ -342,6 +556,7 @@ function killProcessTree(pid) {
  * - Limits output buffer size with truncation marker
  * - Controls concurrency
  * - Decodes output with UTF-8 fatal check + GBK fallback
+ * - Supports detachedTask mode so tasks survive server restart
  */
 export async function safeExec(command, args = [], options = {}) {
   // 1. Whitelist Check
@@ -357,10 +572,15 @@ export async function safeExec(command, args = [], options = {}) {
   await queue.acquire(options.signal);
 
   try {
+    const safeEnv = buildSafeEnv(options.env);
+    const { executable, finalArgs } = resolveWindowsCommand(command, args, safeEnv);
+
+    if (options.detachedTask === true) {
+      return await safeExecDetachedWorker(executable, finalArgs, safeEnv, options);
+    }
+
     return await new Promise((resolve, reject) => {
       if (options.signal?.aborted) return reject(new DOMException('执行已取消', 'AbortError'));
-      const safeEnv = buildSafeEnv(options.env);
-      const { executable, finalArgs } = resolveWindowsCommand(command, args, safeEnv);
 
       const spawnOptions = {
         cwd: options.cwd || process.cwd(),

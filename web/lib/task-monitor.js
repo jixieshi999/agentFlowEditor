@@ -5,8 +5,10 @@ import EventEmitter from 'node:events';
 import { parseCard } from './card-parser.js';
 import { evaluateTask } from './task-evaluator.js';
 import { parseFeedback } from './feedback-parser.js';
-import { readTaskCommandFile, buildTaskPrompt } from './command-writer.js';
-import { buildCommand, resolveEffectiveSettings, getAgentParamMapping } from './agent-params.js';
+import { readTaskCommandAt, buildTaskPrompt } from './command-writer.js';
+import { buildPresetCommand, getPresetPrompt, taskCommandPath } from './task-exec-sync.js';
+import { tokenizeCommandLine } from './task-command-line.js';
+import { buildCommand, resolveEffectiveSettings, getAgentParamMapping, normalizeAgentId, detectAgentFromCommand, sanitizeSettingsForAgent } from './agent-params.js';
 import { buildTaskGraph } from './task-graph.js';
 import { validateParameters, checkOutputDocument } from './parameter-contract.js';
 import { TaskRuns, ACTIVE_RUN_STATUSES, RUN_LABELS } from './task-runs.js';
@@ -42,32 +44,36 @@ const MAX_FEEDBACK_BYTES = 5 * 1024 * 1024; // 5 MB
 const TAIL_BYTES = 1 * 1024 * 1024; // 1 MB
 const MAX_PARAMETER_BYTES = 1 * 1024 * 1024;
 
-export function tokenizeCommandLine(command) {
-  if (typeof command !== 'string' || !command.trim()) return [];
-  const result = [];
-  let token = '', quote = null, started = false;
-  for (let i = 0; i < command.length; i++) {
-    const char = command[i];
-    if (char === '\\' && quote !== "'") {
-      let count = 1;
-      while (command[i + count] === '\\') count++;
-      if (command[i + count] === '"') {
-        token += '\\'.repeat(Math.floor(count / 2));
-        if (count % 2) token += '"';
-        else quote = quote === '"' ? null : '"';
-        i += count; started = true; continue;
-      }
-      token += '\\'.repeat(count); i += count - 1; started = true; continue;
+export { tokenizeCommandLine } from './task-command-line.js';
+
+// Keep other config keys intact when updating a stored Codex command.
+function applyCodexReasoningEffort(tokens, effort, replaceExisting) {
+  const effortArgs = getAgentParamMapping('codex').effort[effort]?.args;
+  if (!effortArgs) return;
+
+  const existing = [];
+  for (let i = 1; i < tokens.length && tokens[i] !== '--'; i++) {
+    const flag = tokens[i];
+    const separate = flag === '-c' || flag === '--config';
+    let assignment;
+    if (separate) assignment = tokens[i + 1];
+    else if (flag.startsWith('--config=')) assignment = flag.slice('--config='.length);
+    else if (flag.startsWith('-c')) assignment = flag.slice(2).replace(/^=/, '');
+
+    if (/^\s*model_reasoning_effort\s*=/.test(assignment || '')) {
+      if (!replaceExisting) return;
+      existing.push({ index: i, count: separate ? 2 : 1 });
     }
-    if ((char === '"' || char === "'") && (!quote || char === quote)) {
-      quote = quote ? null : char; started = true;
-    } else if (/\s/.test(char) && !quote) {
-      if (started) { result.push(token); token = ''; started = false; }
-    } else { token += char; started = true; }
+    if (separate) i++;
   }
-  if (quote) throw new Error('执行命令包含未闭合的引号');
-  if (started) result.push(token);
-  return result;
+
+  if (existing.length) {
+    for (const { index, count } of existing.reverse()) tokens.splice(index, count);
+    tokens.splice(existing.at(-1).index, 0, ...effortArgs);
+  } else {
+    const execIndex = tokens.indexOf('exec');
+    tokens.splice(execIndex === -1 ? 1 : execIndex + 1, 0, ...effortArgs);
+  }
 }
 
 export class TaskMonitor extends EventEmitter {
@@ -90,6 +96,8 @@ export class TaskMonitor extends EventEmitter {
     this.docsWatcher = null;
     this.isScanning = false;
     this.scanPending = false;
+    this.execSettingsWrites = new Map();
+    this.execSettingsRetags = new Map();
     this.graph = buildTaskGraph();
     this.closed = false;
     this.runs = new TaskRuns({
@@ -111,11 +119,11 @@ export class TaskMonitor extends EventEmitter {
     this.setupWatcher();
   }
 
-  stop() {
+  stop(options = {}) {
     this.closed = true;
     clearTimeout(this.runRefreshTimer);
     clearTimeout(this.pendingScanTimer);
-    this.runs.close();
+    this.runs.close(options);
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -157,7 +165,9 @@ export class TaskMonitor extends EventEmitter {
     if (fs.existsSync(tasksDir)) {
       try {
         let debounceTimer = null;
-        this.watcher = fs.watch(tasksDir, { persistent: false }, () => {
+        this.watcher = fs.watch(tasksDir, { persistent: false }, (_event, filename) => {
+          if (filename?.endsWith('.tmp')) return;
+          if (filename && this.isOwnExecSettingsWrite(path.join(tasksDir, filename))) return;
           if (debounceTimer) clearTimeout(debounceTimer);
           debounceTimer = setTimeout(() => {
             if (!this.closed) this.refresh().catch(() => {});
@@ -181,14 +191,45 @@ export class TaskMonitor extends EventEmitter {
     }
   }
 
-  async refresh() {
+  isOwnExecSettingsWrite(filePath) {
+    const expected = this.execSettingsWrites.get(filePath);
+    if (!expected) return false;
+    if (Date.now() > expected.expires) {
+      this.execSettingsWrites.delete(filePath);
+      return false;
+    }
+    try { return fs.readFileSync(filePath, 'utf8') === expected.contents; }
+    catch { return false; }
+  }
+
+  async refreshExecSettings(task, saved, workDirectory) {
+    if (saved) {
+      const expires = Date.now() + 1000;
+      for (const [filePath, item] of this.execSettingsWrites) {
+        if (item.expires < Date.now()) this.execSettingsWrites.delete(filePath);
+      }
+      if (saved.sync.card === 'updated') {
+        this.execSettingsRetags.set(task.cardPath, { before: saved.cardBefore, after: saved.cardAfter });
+        this.execSettingsWrites.set(task.cardPath, { contents: saved.cardAfter, expires });
+      }
+      if (saved.sync.command === 'updated') {
+        this.execSettingsWrites.set(taskCommandPath(task.cardPath, task.id), { contents: saved.commandText, expires });
+      }
+    }
+    // A periodic/SSE scan may have taken its snapshot before the save. Read the files again.
+    while (this.scanPromise) await this.scanPromise.catch(() => {});
+    if (this.getSettings().workDirectory !== workDirectory) return null;
+    return this.refresh({ schedule: false });
+  }
+
+  async refresh({ schedule = true } = {}) {
     if (this.scanPromise) {
       this.scanPending = true;
       return this.scanPromise;
     }
     this.isScanning = true;
     this.scanError = null;
-    this.scanPromise = this.performScan().then(snapshot => {
+    this.scanPromise = this.performScan(schedule).then(snapshot => {
       this.currentSnapshot = snapshot;
       this.emit('snapshot', snapshot);
       return snapshot;
@@ -210,7 +251,7 @@ export class TaskMonitor extends EventEmitter {
     return this.scanPromise;
   }
 
-  async performScan() {
+  async performScan(schedule = true) {
     const settings = this.getSettings();
     const chains = this.getChains() || [];
     this.runs.load(settings.workDirectory);
@@ -304,9 +345,19 @@ export class TaskMonitor extends EventEmitter {
       const previous = this.entries.get(card.id);
       const oldStatus = previous?.card ? previous.state.lastStatus : loaded.state.lastStatus;
 
+      const retag = this.execSettingsRetags.get(cardPath);
+      this.execSettingsRetags.delete(cardPath);
       if (loaded.fingerprint && loaded.fingerprint !== fingerprint) {
-        this.resetTerminal(loaded.state);
+        const execSettingsOnly = retag?.after === json
+          && loaded.fingerprint === this.computeFingerprint(`${retag.before}|${JSON.stringify(overrides)}`, settings);
+        if (!execSettingsOnly) {
+          this.resetTerminal(loaded.state);
+          loaded.state.executionFingerprint = fingerprint;
+        }
       }
+      // Keep already queued runs valid across execution settings saves. A normal card or
+      // contract edit still invalidates queued runs, and a running process is left alone.
+      loaded.state.executionFingerprint ||= loaded.fingerprint || fingerprint;
 
       previousStatuses.set(card.id, oldStatus);
       const entry = {
@@ -344,8 +395,10 @@ export class TaskMonitor extends EventEmitter {
       try { this.saveState(entry, settings.workDirectory); }
       catch { entry.unsaved = true; errors.push('部分任务状态暂时无法保存'); }
     }
-    await this.checkAndAutoTriggerTasks(null, settings);
-    this.runs.pump();
+    if (schedule) {
+      await this.checkAndAutoTriggerTasks(null, settings);
+      this.runs.pump();
+    }
     for (const entry of this.entries.values()) if (entry.run) this.evaluateEntry(entry, now);
     const snapshot = this.buildSnapshot(now, this.entries.size === 0 ? '工作目录下还没有任务卡片' : null, errors);
     for (const notification of notifications) this.notifier?.notify(notification).catch(() => {});
@@ -409,7 +462,10 @@ export class TaskMonitor extends EventEmitter {
       if (stat.size > MAX_PARAMETER_BYTES) {
         return { exists: true, readable: false, value: null, error: '参数文档超过 1 MB' };
       }
-      const content = fs.readFileSync(filePath, 'utf8');
+      let content = fs.readFileSync(filePath, 'utf8');
+      if (content.charCodeAt(0) === 0xFEFF) {
+        content = content.slice(1);
+      }
       const value = JSON.parse(content);
       if (!value || typeof value !== 'object' || Array.isArray(value)) {
         return { exists: true, readable: false, value: null, error: '参数文档必须是 JSON 对象' };
@@ -482,6 +538,17 @@ export class TaskMonitor extends EventEmitter {
       }
       if (['Queued', 'RetryWaiting', 'Starting', 'Running'].includes(run.status)) {
         state.lastStatus = ['Queued', 'RetryWaiting'].includes(run.status) ? 'Waiting' : 'Running';
+        if (run.status === 'Running') {
+          const runRead = readRunFeedback(card.feedbackDoc, run.feedbackBaseline);
+          if (runRead?.readable && state.snapshot) {
+            const live = parseFeedback(runRead.content, card);
+            state.snapshot.progressLines = live.progressLines;
+            state.snapshot.completedStages = live.completedStages;
+            state.snapshot.lastProgress = live.lastProgress;
+            state.snapshot.previewLines = live.previewLines;
+            if (live.lastProgress) state.lastChangedAt = runRead.lastModifiedAt || now.toISOString();
+          }
+        }
         entry.message = entry.parameterErrors.join('；') || run.waitingReason || RUN_LABELS[run.status]; return;
       }
       if (run.status === 'Completed') { state.lastStatus = 'Completed'; return; }
@@ -519,7 +586,8 @@ export class TaskMonitor extends EventEmitter {
     const stateFile = path.join(workDir, '.state', `${id}.json`);
     if (fs.existsSync(stateFile)) {
       try {
-        const raw = fs.readFileSync(stateFile, 'utf8');
+        let raw = fs.readFileSync(stateFile, 'utf8');
+        if (raw.charCodeAt(0) === 0xFEFF) raw = raw.slice(1);
         const parsed = JSON.parse(raw);
         const fp = parsed.Fingerprint || parsed.fingerprint;
         const s = parsed.State || parsed.state;
@@ -552,6 +620,7 @@ export class TaskMonitor extends EventEmitter {
               completedAt: s.CompletedAt || s.completedAt || null,
               blockedAt: s.BlockedAt || s.blockedAt || null,
               lastStatus: status || 'Waiting',
+              executionFingerprint: s.ExecutionFingerprint || s.executionFingerprint || null,
               snapshot: {
                 progressLines,
                 previewLines,
@@ -587,6 +656,7 @@ export class TaskMonitor extends EventEmitter {
       Fingerprint: entry.fingerprint,
       State: {
         FirstSeenAt: entry.state.firstSeenAt,
+        ExecutionFingerprint: entry.state.executionFingerprint,
         WatchStartedAt: entry.state.watchStartedAt,
         LastCheckedAt: entry.state.lastCheckedAt,
         LastChangedAt: entry.state.lastChangedAt,
@@ -786,6 +856,7 @@ export class TaskMonitor extends EventEmitter {
         progress: entry.run && entry.run.status !== 'Completed' ? (entry.message || RUN_LABELS[entry.run.status]) : progressText,
         totalStages: card.totalStages,
         completedStages: snapshot?.completedStages || 0,
+        lastProgress: snapshot?.lastProgress || null,
         lastChangedAt: state.lastChangedAt,
         blockedReason: entry.run?.error || snapshot?.blockedReason || null,
         previewLines: snapshot?.previewLines || [],
@@ -803,7 +874,10 @@ export class TaskMonitor extends EventEmitter {
         inputParameterFiles: entry.inputParameterFiles || {},
         missingInputParameters: entry.missingInputParameters || [],
         doneMarker: card.doneMarker,
+        agent: card.agent,
         model: card.model,
+        effort: card.effort,
+        permission: card.permission,
         conversationId: card.conversationId || null,
         note: card.note
       });
@@ -1004,10 +1078,11 @@ export class TaskMonitor extends EventEmitter {
 
       const requested = entry.state.executionRequested;
       const auto = (entry.card.autoTrigger || settings.autoTriggerOnParentDone) && (this.graph.parentsMap[entry.id] || []).length;
-      if (!requested && (!auto || latest || entry.state.autoTriggeredAt || entry.state.lastStatus === 'Completed')) continue;
+      if (!requested && (!auto || latest || entry.state.autoTriggeredAt
+        || ['Completed', 'Blocked', 'TimedOut'].includes(entry.state.lastStatus))) continue;
       if (entry.blockedBy.length || entry.parameterErrors.length) continue;
       const run = this.runs.enqueue(settings.workDirectory, entry.id, {
-        fingerprint: entry.fingerprint,
+        fingerprint: entry.state.executionFingerprint || entry.fingerprint,
         requestId: entry.state.executionRequestId,
         maxRetries: entry.card.maxRetries ?? settings.taskMaxRetries ?? 0,
         retryDelaySeconds: entry.card.retryDelaySeconds ?? settings.taskRetryDelaySeconds ?? 5
@@ -1027,7 +1102,7 @@ export class TaskMonitor extends EventEmitter {
     if (run.workDirectory !== this.getSettings().workDirectory) return '等待切回任务工作目录';
     const entry = this.findEntry(run.taskId);
     if (!entry || entry.state.stopped) return '任务不存在或已停止';
-    if (entry.fingerprint !== run.fingerprint) return '任务卡片已变化，请停止本次排队后重新启动';
+    if ((entry.state.executionFingerprint || entry.fingerprint) !== run.fingerprint) return '任务卡片已变化，请停止本次排队后重新启动';
     if (this.graph.cycleTaskIds.includes(entry.id)) return '任务依赖存在循环';
     entry.blockedBy = (this.graph.parentsMap[entry.id] || []).filter(id => this.findEntry(id)?.state.lastStatus !== 'Completed');
     if (entry.blockedBy.length) return `等待前置任务：${entry.blockedBy.join('、')}`;
@@ -1049,11 +1124,17 @@ export class TaskMonitor extends EventEmitter {
     run.outputBaseline = { hash: previousOutput.hash || null, mtimeMs: previousOutput.mtimeMs || 0 };
     entry.state.watchStartedAt = new Date().toISOString();
     this.runs.save(run); this.saveState(entry, run.workDirectory);
-    const stored = readTaskCommandFile(run.workDirectory, card.id, settings.taskSubdirectory || 'tasks');
+    const stored = readTaskCommandAt(taskCommandPath(entry.cardPath, card.id));
     let tokens = stored?.commandLineText ? tokenizeCommandLine(stored.commandLineText) : null;
     const prompt = buildTaskPrompt({ taskId: card.id, taskDocRel: card.taskDoc, feedbackDocRel: card.feedbackDoc, doneMarker: card.doneMarker,
       inputFile: run.inputFile, outputDoc: card.outputDoc, parameterVersion: card.parameterVersion, outputSchema: card.outputSchema, runId: run.runId });
-    if (tokens?.length) {
+    if (stored?.settingsSynced) {
+      const overrides = this.taskExecStore?.get(run.workDirectory, card.id);
+      const effective = resolveEffectiveSettings({ card, overrides, defaults: settings });
+      const agent = effective.agent.value;
+      const built = buildPresetCommand(agent, sanitizeSettingsForAgent(agent, effective.effectiveValues), getPresetPrompt(stored, settings), settings);
+      tokens = [built.command, ...built.args];
+    } else if (tokens?.length) {
       // Refresh only the application's generated prompt; custom command arguments
       // and the original command document remain untouched.
       const legacyPrompts = [
@@ -1065,181 +1146,196 @@ export class TaskMonitor extends EventEmitter {
       const generated = stored.managedPrompt || legacyPrompts.find(value => tokens.at(-1) === value);
       if (generated && tokens.at(-1) === generated) tokens[tokens.length - 1] = prompt;
 
-      // 容错与配置补全：若任务未显式指定模型/强度，自动读取看板配置并注入
       const rawExe = tokens[0] || '';
-      const exeLower = path.basename(rawExe).toLowerCase();
-      const agentKey = ['agy', 'agy.exe'].includes(exeLower) ? 'antigravity'
-        : ['codex', 'codex.cmd', 'codex.exe'].includes(exeLower) ? 'codex'
-        : ['gemini', 'gemini.cmd', 'gemini.exe'].includes(exeLower) ? 'gemini'
-        : ['claude', 'claude.cmd', 'claude.exe'].includes(exeLower) ? 'claude'
-        : (card.agent || card.source || settings.defaultAgent || 'antigravity');
-
+      const commandAgentKey = detectAgentFromCommand(rawExe, settings.agentCustomPaths);
+      const fallbackAgentKey = normalizeAgentId(card.agent || card.source || settings.defaultAgent || 'antigravity');
       const overrides = this.taskExecStore?.get(run.workDirectory, card.id) || {};
-      const effective = resolveEffectiveSettings({ agentId: agentKey, card, overrides, defaults: settings });
-      const effectiveModel = effective.effectiveValues.model;
-      const effectiveEffort = effective.effectiveValues.effort;
+      const effective = resolveEffectiveSettings({ agentId: commandAgentKey || fallbackAgentKey, card, overrides, defaults: settings });
+      const targetAgent = normalizeAgentId(effective.effectiveValues.agent);
 
-      if (['agy', 'agy.exe'].includes(exeLower)) {
-        const modeIdx = tokens.indexOf('--mode');
-        if (modeIdx !== -1 && tokens[modeIdx + 1] === 'auto') {
-          tokens.splice(modeIdx, 2);
-        }
-        if (!tokens.includes('--dangerously-skip-permissions')) {
-          const printIdx = tokens.indexOf('--print');
-          if (printIdx !== -1) {
-            tokens.splice(printIdx, 0, '--dangerously-skip-permissions');
-          } else {
-            tokens.splice(1, 0, '--dangerously-skip-permissions');
+      // If user/card switched to another agent (e.g. agy -> codex) while command.txt still holds the old CLI,
+      // rebuild the command for the target agent using the preserved prompt so mismatched flags/models are never sent.
+      if (commandAgentKey && targetAgent && targetAgent !== commandAgentKey) {
+        const preservedPrompt = generated ? prompt : getPresetPrompt(stored, settings);
+        const cleanTargetValues = sanitizeSettingsForAgent(targetAgent, effective.effectiveValues);
+        const rebuilt = buildCommand(
+          { id: targetAgent, customPath: settings.agentCustomPaths?.[targetAgent] },
+          cleanTargetValues,
+          preservedPrompt
+        );
+        tokens = [rebuilt.command, ...rebuilt.args];
+      } else {
+        const exeLower = path.basename(rawExe).toLowerCase();
+        const agentKey = commandAgentKey || fallbackAgentKey;
+        const sanitizedEffective = sanitizeSettingsForAgent(agentKey, effective.effectiveValues);
+        const effectiveModel = sanitizedEffective.model;
+        const effectiveEffort = sanitizedEffective.effort;
+
+        if (['agy', 'agy.exe'].includes(exeLower)) {
+          const modeIdx = tokens.indexOf('--mode');
+          if (modeIdx !== -1 && tokens[modeIdx + 1] === 'auto') {
+            tokens.splice(modeIdx, 2);
           }
-        }
+          if (!tokens.includes('--dangerously-skip-permissions')) {
+            const printIdx = tokens.indexOf('--print');
+            if (printIdx !== -1) {
+              tokens.splice(printIdx, 0, '--dangerously-skip-permissions');
+            } else {
+              tokens.splice(1, 0, '--dangerously-skip-permissions');
+            }
+          }
 
-        // 如果没有指定模型，则自动读取配置加上模型；若有 overrides.model 则更新
-        if (overrides?.model) {
-          const mIdx = tokens.indexOf('--model');
-          if (mIdx !== -1 && mIdx + 1 < tokens.length) {
-            tokens[mIdx + 1] = overrides.model;
-          } else {
+          // 如果没有指定模型，则自动读取配置加上模型；若有 overrides.model 则更新
+          if (overrides?.model) {
+            const mIdx = tokens.indexOf('--model');
+            if (mIdx !== -1 && mIdx + 1 < tokens.length) {
+              tokens[mIdx + 1] = overrides.model;
+            } else {
+              const printIdx = tokens.indexOf('--print');
+              const insertIdx = printIdx !== -1 ? printIdx : Math.max(1, tokens.length - 1);
+              tokens.splice(insertIdx, 0, '--model', overrides.model);
+            }
+          } else if (!tokens.includes('--model') && effectiveModel) {
             const printIdx = tokens.indexOf('--print');
             const insertIdx = printIdx !== -1 ? printIdx : Math.max(1, tokens.length - 1);
-            tokens.splice(insertIdx, 0, '--model', overrides.model);
+            tokens.splice(insertIdx, 0, '--model', effectiveModel);
           }
-        } else if (!tokens.includes('--model') && effectiveModel) {
-          const printIdx = tokens.indexOf('--print');
-          const insertIdx = printIdx !== -1 ? printIdx : Math.max(1, tokens.length - 1);
-          tokens.splice(insertIdx, 0, '--model', effectiveModel);
-        }
 
-        // 如果没有指定强度，则自动读取配置加上强度；若有 overrides.effort 则更新
-        if (overrides?.effort) {
-          const eIdx = tokens.indexOf('--effort');
-          if (eIdx !== -1 && eIdx + 1 < tokens.length) {
-            tokens[eIdx + 1] = overrides.effort;
-          } else {
+          // 如果没有指定强度，则自动读取配置加上强度；若有 overrides.effort 则更新
+          if (overrides?.effort && effectiveEffort) {
+            const eIdx = tokens.indexOf('--effort');
+            if (eIdx !== -1 && eIdx + 1 < tokens.length) {
+              tokens[eIdx + 1] = overrides.effort;
+            } else {
+              const printIdx = tokens.indexOf('--print');
+              const insertIdx = printIdx !== -1 ? printIdx : Math.max(1, tokens.length - 1);
+              tokens.splice(insertIdx, 0, '--effort', overrides.effort);
+            }
+          } else if (!tokens.includes('--effort') && effectiveEffort) {
             const printIdx = tokens.indexOf('--print');
             const insertIdx = printIdx !== -1 ? printIdx : Math.max(1, tokens.length - 1);
-            tokens.splice(insertIdx, 0, '--effort', overrides.effort);
+            tokens.splice(insertIdx, 0, '--effort', effectiveEffort);
           }
-        } else if (!tokens.includes('--effort') && effectiveEffort) {
-          const printIdx = tokens.indexOf('--print');
-          const insertIdx = printIdx !== -1 ? printIdx : Math.max(1, tokens.length - 1);
-          tokens.splice(insertIdx, 0, '--effort', effectiveEffort);
-        }
 
-        const modelIdx = tokens.indexOf('--model');
-        const effortIdx = tokens.indexOf('--effort');
-        if (modelIdx !== -1 && effortIdx !== -1 && effortIdx + 1 < tokens.length) {
-          const mVal = (tokens[modelIdx + 1] || '').toLowerCase();
-          const eVal = (tokens[effortIdx + 1] || '').toLowerCase();
-          if (mVal.endsWith('-high') && (eVal === 'max' || eVal === 'xhigh')) {
-            tokens[effortIdx + 1] = 'high';
-          } else if (mVal.endsWith('-medium') && ['max', 'xhigh', 'high'].includes(eVal)) {
-            tokens[effortIdx + 1] = 'medium';
-          } else if (mVal.endsWith('-low') && ['max', 'xhigh', 'high', 'medium'].includes(eVal)) {
-            tokens[effortIdx + 1] = 'low';
+          const modelIdx = tokens.indexOf('--model');
+          const effortIdx = tokens.indexOf('--effort');
+          if (modelIdx !== -1 && effortIdx !== -1 && effortIdx + 1 < tokens.length) {
+            const mVal = (tokens[modelIdx + 1] || '').toLowerCase();
+            const eVal = (tokens[effortIdx + 1] || '').toLowerCase();
+            if (mVal.endsWith('-high') && (eVal === 'max' || eVal === 'xhigh')) {
+              tokens[effortIdx + 1] = 'high';
+            } else if (mVal.endsWith('-medium') && ['max', 'xhigh', 'high'].includes(eVal)) {
+              tokens[effortIdx + 1] = 'medium';
+            } else if (mVal.endsWith('-low') && ['max', 'xhigh', 'high', 'medium'].includes(eVal)) {
+              tokens[effortIdx + 1] = 'low';
+            }
           }
-        }
-      } else if (['codex', 'codex.cmd', 'codex.exe'].includes(exeLower)) {
-        const bypassIdx = tokens.indexOf('--dangerously-bypass-approvals-and-sandbox');
-        if (bypassIdx !== -1) {
-          tokens.splice(bypassIdx, 1);
+        } else if (commandAgentKey === 'codex') {
+          const bypassIdx = tokens.indexOf('--dangerously-bypass-approvals-and-sandbox');
+          if (bypassIdx !== -1) {
+            tokens.splice(bypassIdx, 1);
+            if (!tokens.includes('-s')) {
+              tokens.splice(bypassIdx, 0, '-s', 'workspace-write');
+            }
+          }
+          // codex exec 不支持 -a / --ask-for-approval（仅交互式 codex 根命令支持），若存在则剔除
+          let aIdx;
+          while ((aIdx = tokens.indexOf('-a')) !== -1) {
+            const count = (aIdx + 1 < tokens.length && !tokens[aIdx + 1].startsWith('-')) ? 2 : 1;
+            tokens.splice(aIdx, count);
+          }
+          let askIdx;
+          while ((askIdx = tokens.indexOf('--ask-for-approval')) !== -1) {
+            const count = (askIdx + 1 < tokens.length && !tokens[askIdx + 1].startsWith('-')) ? 2 : 1;
+            tokens.splice(askIdx, count);
+          }
+          // codex exec 不支持 --effort，若误传则剔除
+          let eIdx;
+          while ((eIdx = tokens.indexOf('--effort')) !== -1) {
+            const count = (eIdx + 1 < tokens.length && !tokens[eIdx + 1].startsWith('-')) ? 2 : 1;
+            tokens.splice(eIdx, count);
+          }
           if (!tokens.includes('-s')) {
-            tokens.splice(bypassIdx, 0, '-s', 'workspace-write');
+            const execIdx = tokens.indexOf('exec');
+            const insertIdx = execIdx !== -1 ? execIdx + 1 : 1;
+            tokens.splice(insertIdx, 0, '-s', 'workspace-write');
           }
-        }
-        // codex exec 不支持 -a / --ask-for-approval（仅交互式 codex 根命令支持），若存在则剔除
-        let aIdx;
-        while ((aIdx = tokens.indexOf('-a')) !== -1) {
-          const count = (aIdx + 1 < tokens.length && !tokens[aIdx + 1].startsWith('-')) ? 2 : 1;
-          tokens.splice(aIdx, count);
-        }
-        let askIdx;
-        while ((askIdx = tokens.indexOf('--ask-for-approval')) !== -1) {
-          const count = (askIdx + 1 < tokens.length && !tokens[askIdx + 1].startsWith('-')) ? 2 : 1;
-          tokens.splice(askIdx, count);
-        }
-        // codex exec 不支持 --effort，若误传则剔除
-        let eIdx;
-        while ((eIdx = tokens.indexOf('--effort')) !== -1) {
-          const count = (eIdx + 1 < tokens.length && !tokens[eIdx + 1].startsWith('-')) ? 2 : 1;
-          tokens.splice(eIdx, count);
-        }
-        if (!tokens.includes('-s')) {
-          const execIdx = tokens.indexOf('exec');
-          const insertIdx = execIdx !== -1 ? execIdx + 1 : 1;
-          tokens.splice(insertIdx, 0, '-s', 'workspace-write');
-        }
-        if (!tokens.includes('--skip-git-repo-check')) {
-          const promptIdx = tokens.length - 1;
-          if (promptIdx >= 1) {
-            tokens.splice(promptIdx, 0, '--skip-git-repo-check');
-          } else {
-            tokens.push('--skip-git-repo-check');
+          if (!tokens.includes('--skip-git-repo-check')) {
+            const promptIdx = tokens.length - 1;
+            if (promptIdx >= 1) {
+              tokens.splice(promptIdx, 0, '--skip-git-repo-check');
+            } else {
+              tokens.push('--skip-git-repo-check');
+            }
           }
-        }
 
-        // 如果没有指定模型，则自动读取配置加上模型；若有 overrides.model 则更新
-        if (overrides?.model) {
-          const mIdx = tokens.indexOf('-m');
-          if (mIdx !== -1 && mIdx + 1 < tokens.length) {
-            tokens[mIdx + 1] = overrides.model;
-          } else {
-            const modelIdx = tokens.indexOf('--model');
-            if (modelIdx !== -1 && modelIdx + 1 < tokens.length) {
-              tokens[modelIdx + 1] = overrides.model;
+          // 如果没有指定模型，则自动读取配置加上模型；若有 overrides.model 则更新
+          if (overrides?.model) {
+            const mIdx = tokens.indexOf('-m');
+            if (mIdx !== -1 && mIdx + 1 < tokens.length) {
+              tokens[mIdx + 1] = overrides.model;
             } else {
-              const execIdx = tokens.indexOf('exec');
-              const insertIdx = execIdx !== -1 ? execIdx + 1 : 1;
-              tokens.splice(insertIdx, 0, '-m', overrides.model);
+              const modelIdx = tokens.indexOf('--model');
+              if (modelIdx !== -1 && modelIdx + 1 < tokens.length) {
+                tokens[modelIdx + 1] = overrides.model;
+              } else {
+                const execIdx = tokens.indexOf('exec');
+                const insertIdx = execIdx !== -1 ? execIdx + 1 : 1;
+                tokens.splice(insertIdx, 0, '-m', overrides.model);
+              }
+            }
+          } else if (!tokens.includes('-m') && !tokens.includes('--model') && effectiveModel) {
+            const execIdx = tokens.indexOf('exec');
+            const insertIdx = execIdx !== -1 ? execIdx + 1 : 1;
+            tokens.splice(insertIdx, 0, '-m', effectiveModel);
+          }
+          if (effectiveEffort) {
+            applyCodexReasoningEffort(tokens, effectiveEffort, effective.effort.source !== 'default');
+          }
+        } else if (['gemini', 'gemini.cmd', 'gemini.exe'].includes(exeLower)) {
+          let eIdx;
+          while ((eIdx = tokens.indexOf('--effort')) !== -1) {
+            const count = (eIdx + 1 < tokens.length && !tokens[eIdx + 1].startsWith('-')) ? 2 : 1;
+            tokens.splice(eIdx, count);
+          }
+          if (!tokens.includes('--skip-trust')) {
+            const pIdx = tokens.indexOf('-p');
+            if (pIdx !== -1) {
+              tokens.splice(pIdx, 0, '--skip-trust');
+            } else {
+              tokens.splice(1, 0, '--skip-trust');
             }
           }
-        } else if (!tokens.includes('-m') && !tokens.includes('--model') && effectiveModel) {
-          const execIdx = tokens.indexOf('exec');
-          const insertIdx = execIdx !== -1 ? execIdx + 1 : 1;
-          tokens.splice(insertIdx, 0, '-m', effectiveModel);
-        }
-      } else if (['gemini', 'gemini.cmd', 'gemini.exe'].includes(exeLower)) {
-        let eIdx;
-        while ((eIdx = tokens.indexOf('--effort')) !== -1) {
-          const count = (eIdx + 1 < tokens.length && !tokens[eIdx + 1].startsWith('-')) ? 2 : 1;
-          tokens.splice(eIdx, count);
-        }
-        if (!tokens.includes('--skip-trust')) {
-          const pIdx = tokens.indexOf('-p');
-          if (pIdx !== -1) {
-            tokens.splice(pIdx, 0, '--skip-trust');
-          } else {
-            tokens.splice(1, 0, '--skip-trust');
-          }
-        }
-        if (overrides?.model) {
-          const mIdx = tokens.indexOf('-m');
-          if (mIdx !== -1 && mIdx + 1 < tokens.length) {
-            tokens[mIdx + 1] = overrides.model;
-          } else {
-            const modelIdx = tokens.indexOf('--model');
-            if (modelIdx !== -1 && modelIdx + 1 < tokens.length) {
-              tokens[modelIdx + 1] = overrides.model;
+          if (overrides?.model) {
+            const mIdx = tokens.indexOf('-m');
+            if (mIdx !== -1 && mIdx + 1 < tokens.length) {
+              tokens[mIdx + 1] = overrides.model;
             } else {
-              const pIdx = tokens.indexOf('-p');
-              const insertIdx = pIdx !== -1 ? pIdx : 1;
-              tokens.splice(insertIdx, 0, '-m', overrides.model);
+              const modelIdx = tokens.indexOf('--model');
+              if (modelIdx !== -1 && modelIdx + 1 < tokens.length) {
+                tokens[modelIdx + 1] = overrides.model;
+              } else {
+                const pIdx = tokens.indexOf('-p');
+                const insertIdx = pIdx !== -1 ? pIdx : 1;
+                tokens.splice(insertIdx, 0, '-m', overrides.model);
+              }
             }
+          } else if (!tokens.includes('-m') && !tokens.includes('--model') && effectiveModel) {
+            const pIdx = tokens.indexOf('-p');
+            const insertIdx = pIdx !== -1 ? pIdx : 1;
+            tokens.splice(insertIdx, 0, '-m', effectiveModel);
           }
-        } else if (!tokens.includes('-m') && !tokens.includes('--model') && effectiveModel) {
-          const pIdx = tokens.indexOf('-p');
-          const insertIdx = pIdx !== -1 ? pIdx : 1;
-          tokens.splice(insertIdx, 0, '-m', effectiveModel);
-        }
-      } else if (['claude', 'claude.cmd', 'claude.exe'].includes(exeLower)) {
-        if (overrides?.model) {
-          const mIdx = tokens.indexOf('--model');
-          if (mIdx !== -1 && mIdx + 1 < tokens.length) {
-            tokens[mIdx + 1] = overrides.model;
-          } else {
-            tokens.splice(1, 0, '--model', overrides.model);
+        } else if (['claude', 'claude.cmd', 'claude.exe'].includes(exeLower)) {
+          if (overrides?.model) {
+            const mIdx = tokens.indexOf('--model');
+            if (mIdx !== -1 && mIdx + 1 < tokens.length) {
+              tokens[mIdx + 1] = overrides.model;
+            } else {
+              tokens.splice(1, 0, '--model', overrides.model);
+            }
+          } else if (!tokens.includes('--model') && effectiveModel) {
+            tokens.splice(1, 0, '--model', effectiveModel);
           }
-        } else if (!tokens.includes('--model') && effectiveModel) {
-          tokens.splice(1, 0, '--model', effectiveModel);
         }
       }
     }
@@ -1247,17 +1343,23 @@ export class TaskMonitor extends EventEmitter {
       const overrides = this.taskExecStore?.get(run.workDirectory, card.id) || {};
       const effective = resolveEffectiveSettings({ card, overrides, defaults: settings });
       const agent = effective.agent.value;
-      const mapping = getAgentParamMapping(agent);
-      const effectiveVals = { ...effective.effectiveValues };
-      if (mapping && effectiveVals.effort && mapping.effort?.[effectiveVals.effort]?.mapped === false) {
-        effectiveVals.effort = undefined;
-      }
+      const effectiveVals = sanitizeSettingsForAgent(agent, effective.effectiveValues);
       const command = buildCommand({ id: agent, customPath: settings.agentCustomPaths?.[agent] }, effectiveVals, prompt);
       tokens = [command.command, ...command.args];
     }
+    const runDir = path.join(run.workDirectory, '.state', 'runs');
+    const statusFile = path.join(runDir, `${run.runId}.attempt-${run.attempt}.worker.json`);
+    const stdoutFile = path.join(runDir, `${run.runId}.attempt-${run.attempt}.stdout.log`);
+    const stderrFile = path.join(runDir, `${run.runId}.attempt-${run.attempt}.stderr.log`);
     // Custom commands receive the same immutable input snapshot through the environment.
     return this.safeExecFn(tokens[0], tokens.slice(1), {
-      ...hooks, queue: this.processQueue, cwd: run.workDirectory,
+      ...hooks,
+      detachedTask: true,
+      statusFile,
+      stdoutFile,
+      stderrFile,
+      queue: this.processQueue,
+      cwd: run.workDirectory,
       env: {
         ...buildProxyEnv(settings),
         AGENT_TASK_INPUT: run.inputFile,

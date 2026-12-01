@@ -127,41 +127,88 @@ export function writeTaskCommandFile(workDirectory, taskId, options = {}) {
   };
 }
 
-/**
- * 从 <taskId>.command.txt 中解析提取命令及元信息
- */
+const COMMAND_HEADINGS = new Map([
+  ['命令', 'command'], ['command', 'command'],
+  ['前置条件', 'conditions'], ['prerequisites', 'conditions'],
+  ['返回值', 'result'], ['return value', 'result'],
+  ['任务提示词', 'prompt'], ['managed prompt', 'prompt'],
+  ['执行设置同步', 'sync'], ['execution settings sync', 'sync']
+]);
+
+function commandSections(raw) {
+  const headings = [...raw.matchAll(/^(?:\uFEFF)?(?:【([^】\r\n]+)】|\[([^\]\r\n]+)\])[\t ]*(?:\r?\n|$)/gm)]
+    .map(match => ({ name: COMMAND_HEADINGS.get((match[1] || match[2]).toLowerCase()), index: match.index,
+      start: match.index + match[0].length }));
+  const sections = new Map();
+  for (const [index, header] of headings.entries()) {
+    if (!header.name) continue;
+    if (sections.has(header.name)) throw new Error('command.txt 含有重复节标题');
+    sections.set(header.name, { start: header.start, end: headings[index + 1]?.index ?? raw.length });
+  }
+  return sections;
+}
+
+export function parseTaskCommand(raw, filePath) {
+  const sections = commandSections(raw);
+  const body = (name) => {
+    const range = sections.get(name);
+    return range ? raw.slice(range.start, range.end).trim() : '';
+  };
+  const conditionsText = body('conditions');
+  const managedPrompt = sections.has('prompt') ? JSON.parse(body('prompt')) : null;
+  if (sections.has('prompt') && (typeof managedPrompt !== 'string' || !managedPrompt.trim())) {
+    throw new Error('command.txt 的托管提示词无效');
+  }
+  return {
+    filePath,
+    commandLineText: body('command'),
+    conditionsText,
+    returnValue: body('result'),
+    managedPrompt,
+    settingsSynced: body('sync') === 'v1',
+    hasCommandSection: sections.has('command'),
+    autoTrigger: conditionsText.includes('自动触发模式: 开启') || /auto-?trigger\s*:\s*(?:enabled|true|on)/i.test(conditionsText),
+    raw
+  };
+}
+
+// Keep prerequisites, return values, headings and any extra sections verbatim.
+export function replaceTaskCommand(raw, commandLineText, { managedPrompt, workDirectory, parentIds, autoTrigger }) {
+  const newline = raw.includes('\r\n') ? '\r\n' : '\n';
+  const sections = commandSections(raw);
+  const range = sections.get('command');
+  let next;
+  if (range) {
+    next = raw.slice(0, range.start) + (range.start > 0 && raw[range.start - 1] !== '\n' ? newline : '')
+      + commandLineText + newline + newline + raw.slice(range.end);
+    const promptRange = commandSections(next).get('prompt');
+    if (promptRange) {
+      const value = managedPrompt ? JSON.stringify(managedPrompt) + newline + newline : '';
+      if (!managedPrompt) throw new Error('托管提示词与预置命令不一致，请核对 command.txt');
+      next = next.slice(0, promptRange.start) + value + next.slice(promptRange.end);
+    } else if (managedPrompt) {
+      next = next.trimEnd() + newline + newline + '【任务提示词】' + newline + JSON.stringify(managedPrompt) + newline;
+    }
+    if (sections.has('sync')) return next;
+  } else {
+    if (raw.trim()) throw new Error('command.txt 缺少可安全更新的【命令】节');
+    next = [
+      '【命令】', commandLineText, '', '【前置条件】',
+      `- 工作目录: ${workDirectory}`,
+      `- 依赖前置任务: ${parentIds?.length ? parentIds.join(', ') : '无'}`,
+      `- 自动触发模式: ${autoTrigger ? '开启（上游依赖任务全部完成时自动执行）' : '未开启（需手动执行）'}`,
+      '', '【返回值】', '等待执行完成', '', '【任务提示词】', JSON.stringify(managedPrompt), ''
+    ].join(newline);
+  }
+  return next.trimEnd() + newline + newline + '【执行设置同步】' + newline + 'v1' + newline;
+}
+
+export function readTaskCommandAt(filePath) {
+  try { return parseTaskCommand(fs.readFileSync(filePath, 'utf8'), filePath); }
+  catch { return null; }
+}
+
 export function readTaskCommandFile(workDirectory, taskId, taskSubdir = 'tasks') {
   if (!workDirectory || !taskId) return null;
-  const resolvedWorkDir = path.resolve(workDirectory);
-  const commandFilePath = path.join(resolvedWorkDir, taskSubdir, `${taskId}.command.txt`);
-
-  if (!fs.existsSync(commandFilePath)) {
-    return null;
-  }
-
-  try {
-    const raw = fs.readFileSync(commandFilePath, 'utf8');
-    const cmdMatch = raw.match(/(?:【命令】|\[Command\])\s*\r?\n([\s\S]*?)(?=\r?\n(?:【|\[)|$)/i);
-    const condMatch = raw.match(/(?:【前置条件】|\[Prerequisites\])\s*\r?\n([\s\S]*?)(?=\r?\n(?:【|\[)|$)/i);
-    const retMatch = raw.match(/(?:【返回值】|\[Return Value\])\s*\r?\n([\s\S]*?)(?=\r?\n(?:【|\[)|$)/i);
-    const promptMatch = raw.match(/(?:【任务提示词】|\[Managed Prompt\])\s*\r?\n([^\r\n]+)/i);
-
-    const commandLineText = cmdMatch ? cmdMatch[1].trim() : '';
-    const conditionsText = condMatch ? condMatch[1].trim() : '';
-    const returnValue = retMatch ? retMatch[1].trim() : '';
-
-    const autoTrigger = conditionsText.includes('自动触发模式: 开启') || /auto-?trigger\s*:\s*(?:enabled|true|on)/i.test(conditionsText);
-
-    return {
-      filePath: commandFilePath,
-      commandLineText,
-      conditionsText,
-      returnValue,
-      managedPrompt: promptMatch ? JSON.parse(promptMatch[1]) : null,
-      autoTrigger,
-      raw
-    };
-  } catch {
-    return null;
-  }
+  return readTaskCommandAt(path.join(path.resolve(workDirectory), taskSubdir, `${taskId}.command.txt`));
 }

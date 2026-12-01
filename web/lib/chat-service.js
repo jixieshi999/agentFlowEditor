@@ -2,7 +2,8 @@ import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { safeExec } from './safe-exec.js';
-import { buildCommand, resolveEffectiveSettings, getAgentParamMapping } from './agent-params.js';
+import { buildCommand, getAgentParamMapping } from './agent-params.js';
+import { supportsCodexModelEffort } from './codex-models.js';
 import { validateTaskId, assertSafePathInside } from './template-store.js';
 import { writeTaskCommandFile } from './command-writer.js';
 import { buildProxyEnv } from './settings-store.js';
@@ -81,7 +82,8 @@ export class ChatService {
       // 2. 确定生效的执行参数
       const agentId = overrideAgent || chat.meta.agent || 'antigravity';
       const model = overrideModel || chat.meta.model || null;
-      const effort = overrideEffort || chat.meta.effort || null;
+      let effort = (overrideEffort === undefined ? chat.meta.effort : overrideEffort) || null;
+      if (agentId === 'codex' && !supportsCodexModelEffort(model, effort)) effort = null;
       const permission = overridePermission || chat.meta.permission || null;
 
       // 更新会话元数据（如果用户调整了设置）
@@ -349,8 +351,10 @@ export class ChatService {
 
     const cardAgent = execSettings.agent || settings.defaultAgent || undefined;
     const cardMapping = cardAgent ? getAgentParamMapping(cardAgent) : null;
+    const cardModel = typeof execSettings.model === 'string' ? execSettings.model.trim() || undefined : undefined;
     let cardEffort = execSettings.effort || undefined;
-    if (cardEffort && cardMapping?.effort?.[cardEffort]?.mapped === false) {
+    if (cardMapping?.effort?.[cardEffort]?.mapped === false
+      || (cardAgent === 'codex' && !supportsCodexModelEffort(cardModel, cardEffort))) {
       cardEffort = undefined;
     }
 
@@ -376,7 +380,7 @@ export class ChatService {
       staleAfterMinutes: settings.defaultStaleAfterMinutes || 30,
       maxWatchHours: settings.defaultMaxWatchHours || 30,
       agent: cardAgent,
-      model: (execSettings.model && typeof execSettings.model === 'string' && execSettings.model.trim()) ? execSettings.model.trim() : undefined,
+      model: cardModel,
       effort: cardEffort,
       permission: execSettings.permission || undefined,
       conversationId: chatId

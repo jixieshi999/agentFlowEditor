@@ -33,7 +33,9 @@ export class TaskContractStore {
   file(workDirectory) { return path.join(workDirectory, '.state', 'task-contracts.json'); }
   load(workDirectory) {
     if (!fs.existsSync(this.file(workDirectory))) return {};
-    const data = JSON.parse(fs.readFileSync(this.file(workDirectory), 'utf8'));
+    let raw = fs.readFileSync(this.file(workDirectory), 'utf8');
+    if (raw.charCodeAt(0) === 0xFEFF) raw = raw.slice(1);
+    const data = JSON.parse(raw);
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('任务参数配置格式无效');
     return data;
   }
