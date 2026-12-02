@@ -5,6 +5,8 @@ import path from 'node:path';
 import os from 'node:os';
 import { ChatStore } from '../lib/chat-store.js';
 import { ChatService } from '../lib/chat-service.js';
+import { ChatStreamParser, decodeCliReply } from '../lib/chat-stream-parser.js';
+import { runCodexAppServer } from '../lib/codex-app-server.js';
 import { parseCard } from '../lib/card-parser.js';
 import { SettingsStore } from '../lib/settings-store.js';
 import { createServer } from '../server.js';
@@ -582,5 +584,255 @@ describe('Chat HTTP Endpoints Integration Tests', () => {
     assert.equal(stopRes.status, 200);
     const stopData = await stopRes.json();
     assert.equal(stopData.success, true);
+  });
+
+  test('ChatStreamParser extracts normalized stream chunks and final reply from agy stream-json and codex json', () => {
+    const agyLines = [
+      JSON.stringify({ event: 'init', conversation_id: 'agy-conv-998877', init: { model: 'gemini-4-hydrogen-high', permission_mode: 'request-review' } }),
+      JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'agy-conv-998877', step_index: 0, state: 'DONE', step_type: 'user_input' } }),
+      JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'agy-conv-998877', step_index: 1, state: 'ACTIVE', step_type: 'agent_response', text_delta: '第一部分' } }),
+      JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'agy-conv-998877', step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: '第二部分' } }),
+      JSON.stringify({ event: 'result', result: { conversation_id: 'agy-conv-998877', status: 'SUCCESS', response: '第一部分第二部分' } })
+    ];
+    const parser = new ChatStreamParser('antigravity');
+    const emitted = agyLines.flatMap(l => parser.feedLine(l, false));
+    assert.ok(emitted.some(e => e.kind === 'status'));
+    assert.ok(emitted.some(e => e.kind === 'delta' && e.text === '第一部分'));
+    const agyFinal = parser.finalize(agyLines.join('\n'), '');
+    assert.equal(agyFinal.text, '第一部分第二部分');
+    assert.equal(agyFinal.sessionId, 'agy-conv-998877');
+
+    const codexFinal = decodeCliReply('codex', [
+      JSON.stringify({ type: 'thread.started', thread_id: 'codex-thread-1234' }),
+      JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Codex 回复' } })
+    ].join('\n'), '');
+    assert.equal(codexFinal.text, 'Codex 回复');
+    assert.equal(codexFinal.sessionId, 'codex-thread-1234');
+  });
+
+  test('POST /api/chats/:id/messages supports SSE streaming chunks and /confirm interactive approval flow', async () => {
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      'x-access-token': testPassword
+    };
+
+    const createRes = await fetch(`${baseUrl}/api/chats`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ title: '交互流式确认测试', agent: 'codex', permission: 'ask' })
+    });
+    const { chat } = await createRes.json();
+
+    const { safeExec } = await import('../lib/safe-exec.js');
+    const origSafeExec = serverInstance.chatService.safeExecFn;
+    const origAppServerRunner = serverInstance.chatService.appServerRunner;
+    serverInstance.chatService.safeExecFn = safeExec;
+    serverInstance.chatService.appServerRunner = async (opts) => {
+      opts.onChunk?.({ kind: 'status', text: 'Codex 交互会话已就绪' });
+      opts.onChunk?.({ kind: 'tool', itemId: 'cmd-1', title: '执行命令: npm test', status: 'active' });
+      const decision = await opts.onConfirm?.({
+        kind: 'command',
+        agent: 'codex',
+        title: 'Codex 请求执行命令授权',
+        command: 'npm test',
+        cwd: tmpWorkDir,
+        options: [{ id: 'accept', label: '允许本次' }]
+      });
+      assert.equal(decision?.decision, 'accept');
+      opts.onChunk?.({ kind: 'tool', itemId: 'cmd-1', title: '执行命令: npm test', status: 'done', detail: 'all passed' });
+      opts.onChunk?.({ kind: 'delta', itemId: 'msg-1', text: '已授权并执行完成' });
+      return { staleSession: false, exitCode: 0, stdout: '已授权并执行完成', sessionId: 'codex-thread-live-1' };
+    };
+
+    try {
+      const sseRes = await fetch(`${baseUrl}/api/chats/${chat.id}/messages`, {
+        method: 'POST',
+        headers: {
+          ...authHeaders,
+          Accept: 'text/event-stream'
+        },
+        body: JSON.stringify({ content: '运行测试并确认', agent: 'codex', permission: 'ask' })
+      });
+      assert.equal(sseRes.status, 200);
+      assert.match(sseRes.headers.get('content-type') || '', /text\/event-stream/);
+
+      const reader = sseRes.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      const events = [];
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split('\n\n');
+        buffer = frames.pop() ?? '';
+        for (const frame of frames) {
+          if (!frame.trim() || frame.startsWith(':')) continue;
+          let evName = 'message';
+          let dataStr = '';
+          for (const line of frame.split('\n')) {
+            if (line.startsWith('event:')) evName = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataStr += line.slice(5).trimStart();
+          }
+          const payload = JSON.parse(dataStr);
+          events.push({ event: evName, payload });
+          if (evName === 'confirm') {
+            const confirmRes = await fetch(`${baseUrl}/api/chats/${chat.id}/confirm`, {
+              method: 'POST',
+              headers: authHeaders,
+              body: JSON.stringify({ confirmId: payload.confirmId, decision: 'accept' })
+            });
+            assert.equal(confirmRes.status, 200);
+          }
+        }
+      }
+
+      assert.ok(events.some(e => e.event === 'chunk' && e.payload.kind === 'tool'));
+      assert.ok(events.some(e => e.event === 'confirm' && e.payload.command === 'npm test'));
+      assert.ok(events.some(e => e.event === 'chunk' && e.payload.kind === 'delta' && e.payload.text === '已授权并执行完成'));
+      const finalEv = events.find(e => e.event === 'result');
+      assert.ok(finalEv);
+      assert.equal(finalEv.payload.assistantMessage.content, '已授权并执行完成');
+    } finally {
+      serverInstance.chatService.safeExecFn = origSafeExec;
+      serverInstance.chatService.appServerRunner = origAppServerRunner;
+    }
+  });
+
+  test('runCodexAppServer speaks real JSON-RPC stdio protocol over child process with approval', async () => {
+    const binDir = fs.mkdtempSync(path.join(tmpWorkDir, 'fake-codex-'));
+    const serverJs = path.join(binDir, 'fake-codex-server.js');
+    fs.writeFileSync(serverJs, `
+const readline = require('node:readline');
+if (process.argv[2] !== 'app-server' || process.argv[3] !== '--listen' || process.argv[4] !== 'stdio://') {
+  process.exit(2);
+}
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ id: msg.id, result: { userAgent: 'fake-codex' } }));
+  } else if (msg.method === 'thread/start') {
+    console.log(JSON.stringify({ id: msg.id, result: { thread: { id: 'thread-rpc-001' } } }));
+  } else if (msg.method === 'turn/start') {
+    console.log(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn-1' } } }));
+    console.log(JSON.stringify({ method: 'item/commandExecution/requestApproval', id: 99, params: { command: 'echo hi', cwd: process.cwd(), reason: 'test cmd' } }));
+  } else if (msg.id === 99) {
+    console.log(JSON.stringify({ method: 'item/agentMessage/delta', params: { itemId: 'm1', delta: 'Decision=' + msg.result.decision } }));
+    console.log(JSON.stringify({ method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'completed', items: [{ type: 'agentMessage', text: 'Decision=' + msg.result.decision }] } } }));
+  }
+});
+`, 'utf8');
+
+    let cmdPath;
+    if (process.platform === 'win32') {
+      cmdPath = path.join(binDir, 'fake-codex.cmd');
+      fs.writeFileSync(cmdPath, `@ECHO off\r\nSET "CODEX_CLI_JS=%~dp0\\fake-codex-server.js"\r\n"%_prog%" "%CODEX_CLI_JS%" %*\r\n`, 'utf8');
+    } else {
+      cmdPath = path.join(binDir, 'fake-codex');
+      fs.writeFileSync(cmdPath, `#!/usr/bin/env node\nrequire('./fake-codex-server.js');\n`, 'utf8');
+      fs.chmodSync(cmdPath, 0o755);
+    }
+
+    const streamed = [];
+    let confirmPrompt = null;
+    const res = await runCodexAppServer({
+      command: cmdPath,
+      whitelist: [cmdPath],
+      cwd: tmpWorkDir,
+      prompt: 'Run test',
+      permission: 'ask',
+      timeoutMs: 10000,
+      onChunk: (ev) => streamed.push(ev),
+      onConfirm: async (payload) => {
+        confirmPrompt = payload;
+        return { decision: 'acceptForSession' };
+      }
+    });
+
+    assert.equal(confirmPrompt?.kind, 'command');
+    assert.equal(confirmPrompt?.command, 'echo hi');
+    assert.equal(res.staleSession, false);
+    assert.equal(res.sessionId, 'thread-rpc-001');
+    assert.equal(res.stdout, 'Decision=acceptForSession');
+    assert.ok(streamed.some(ev => ev.kind === 'delta' && ev.text === 'Decision=acceptForSession'));
+  });
+
+  test('sendMessage escalates agy headless ask-mode stalls via onConfirm and retries with accept-edits', async () => {
+    const localChatStore = serverInstance.chatService.chatStore;
+    const svc = serverInstance.chatService;
+    const origSafeExec = svc.safeExecFn;
+    const meta = localChatStore.create(tmpWorkDir, { agent: 'antigravity', permission: 'ask' });
+    let seenArgs = [];
+    let attempt = 0;
+    const { safeExec } = await import('../lib/safe-exec.js');
+    svc.safeExecFn = async (exec, args, opts) => {
+      attempt += 1;
+      seenArgs.push([...args]);
+      if (attempt === 1) {
+        return safeExec('node', ['-e', 'console.log(JSON.stringify({event:"init",conversation_id:"agy-stall-1",init:{permission_mode:"request-review"}})); setTimeout(()=>{}, 5000);'], {
+          ...opts,
+          whitelist: ['node']
+        });
+      }
+      return safeExec('node', ['-e', 'console.log(JSON.stringify({event:"result",result:{conversation_id:"agy-stall-1",status:"SUCCESS",response:"权限升级后成功"}}));'], {
+        ...opts,
+        whitelist: ['node']
+      });
+    };
+
+    try {
+      const chunks = [];
+      const confirms = [];
+      const res = await svc.sendMessage(tmpWorkDir, meta.id, {
+        content: '创建测试文件',
+        stream: true,
+        agyStallTimeoutMs: 80,
+        onChunk: (ev) => chunks.push(ev),
+        onConfirm: (payload) => {
+          confirms.push(payload);
+          setTimeout(() => svc.confirmAction(meta.id, { confirmId: payload.confirmId, decision: 'accept-edits' }), 15);
+        }
+      });
+
+      assert.equal(res.success, true);
+      assert.equal(res.assistantMessage.content, '权限升级后成功');
+      assert.equal(confirms.length, 1);
+      assert.equal(confirms[0].kind, 'escalation');
+      assert.ok(seenArgs[0].includes('--output-format'));
+      assert.ok(seenArgs[1].includes('accept-edits'));
+    } finally {
+      svc.safeExecFn = origSafeExec;
+    }
+  });
+
+  test('POST /api/chats/:id/messages rejects unconfirmed auto permission and accepts riskConfirmed', async () => {
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      'x-access-token': testPassword
+    };
+    const { chat } = await fetch(`${baseUrl}/api/chats`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ title: '风控确认测试', agent: 'antigravity' })
+    }).then(r => r.json());
+
+    const blockedRes = await fetch(`${baseUrl}/api/chats/${chat.id}/messages`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ content: '危险执行', permission: 'auto' })
+    });
+    assert.equal(blockedRes.status, 400);
+    const blockedJson = await blockedRes.json();
+    assert.match(blockedJson.error, /风险确认/);
+
+    const okRes = await fetch(`${baseUrl}/api/chats/${chat.id}/messages`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ content: '安全执行', permission: 'auto', riskConfirmed: true })
+    });
+    assert.equal(okRes.status, 200);
+    const okJson = await okRes.json();
+    assert.equal(okJson.assistantMessage.content, 'HTTP Mock 响应');
   });
 });

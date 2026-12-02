@@ -3651,9 +3651,10 @@ class AgentTaskBoardApp {
 
     if (inputContent) {
       inputContent.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
           e.preventDefault();
-          this.sendChatMessage();
+          if (sendBtn && !sendBtn.disabled) sendBtn.click();
+          else this.sendChatMessage();
         }
       });
     }
@@ -3711,8 +3712,9 @@ class AgentTaskBoardApp {
     } catch {}
   }
 
-  async fetchAgentModels(agentId) {
-    const response = await fetch(`/api/agents/${encodeURIComponent(agentId)}/models`);
+  async fetchAgentModels(agentId, refresh = false) {
+    const suffix = refresh ? '?refresh=1' : '';
+    const response = await fetch(`/api/agents/${encodeURIComponent(agentId)}/models${suffix}`);
     if (!response.ok) throw new Error('无法获取模型列表');
     const { models } = await response.json();
     const list = Array.isArray(models) ? models : [];
@@ -3745,6 +3747,40 @@ class AgentTaskBoardApp {
     this.syncEffortSelect(document.getElementById('chat-param-effort'), agentId, modelId, mapping);
   }
 
+  renderModelPills(containerEl, inputEl, models = [], onPick = null) {
+    if (!containerEl) return;
+    if (!Array.isArray(models) || models.length === 0) {
+      containerEl.innerHTML = '';
+      return;
+    }
+    const current = inputEl?.value?.trim() || '';
+    const isEn = _getLanguage() === 'en';
+    const sourceBadge = (src) => {
+      if (src === 'cli') return 'CLI';
+      if (src === 'config') return isEn ? 'Config' : '配置';
+      if (src === 'catalog') return isEn ? 'Catalog' : '目录';
+      return '';
+    };
+    containerEl.innerHTML = models.map(m => {
+      const id = typeof m === 'string' ? m : m.id;
+      const label = typeof m === 'string' ? m : (m.label || m.id);
+      const badge = sourceBadge(m?.source);
+      const active = current === id;
+      return `<button type="button" class="agent-model-pill${active ? ' active' : ''}" data-model-id="${escapeHtml(id)}" title="${escapeHtml(id)}">${escapeHtml(label)}${badge ? `<span class="agent-model-pill-source">${escapeHtml(badge)}</span>` : ''}</button>`;
+    }).join('');
+
+    containerEl.querySelectorAll('.agent-model-pill').forEach(btn => {
+      btn.onclick = () => {
+        const picked = btn.dataset.modelId || '';
+        if (inputEl) inputEl.value = picked;
+        containerEl.querySelectorAll('.agent-model-pill').forEach(el => {
+          el.classList.toggle('active', (el.dataset.modelId || '') === picked);
+        });
+        if (typeof onPick === 'function') onPick(picked);
+      };
+    });
+  }
+
   async updateChatModelOptions() {
     const agentSelect = document.getElementById('chat-param-agent');
     const modelSelect = document.getElementById('chat-param-model');
@@ -3758,6 +3794,7 @@ class AgentTaskBoardApp {
       if (permissionSelect.selectedOptions[0]?.disabled) permissionSelect.value = '';
     }
     const isEn = _getLanguage() === 'en';
+    const previousValue = modelSelect.value || '';
     modelSelect.innerHTML = `<option value="">${isEn ? 'Default Model' : '默认模型'}</option>`;
     this.syncChatEffortSelect();
 
@@ -3771,6 +3808,18 @@ class AgentTaskBoardApp {
         const name = typeof m === 'string' ? m : (m.label || m.name || m.id);
         modelSelect.insertAdjacentHTML('beforeend', `<option value="${escapeHtml(id)}">${escapeHtml(name)}</option>`);
       }
+      const savedDefault = this.settings?.agentDefaults?.[agentId]?.model || '';
+      const hasLiveCliModels = models.some(m => m?.source === 'cli');
+      const staleDefault = agentId === 'antigravity' && savedDefault === 'gemini-3.8-flash-high'
+        && hasLiveCliModels && !models.some(m => m.id === savedDefault);
+      if (previousValue && models.some(m => (typeof m === 'string' ? m : m.id) === previousValue)) {
+        modelSelect.value = previousValue;
+      } else if (!this.activeChatId && staleDefault && models.length > 0) {
+        modelSelect.value = typeof models[0] === 'string' ? models[0] : models[0].id;
+      } else if (savedDefault && modelSelect.options?.[0]) {
+        modelSelect.options[0].textContent = `${isEn ? 'Default' : '默认模型'} (${savedDefault})`;
+      }
+      this.syncChatEffortSelect();
     } catch {}
   }
 
@@ -3890,12 +3939,146 @@ class AgentTaskBoardApp {
     container.scrollTop = container.scrollHeight;
   }
 
+  async showCliConfirmDialog(payload = {}) {
+    const modal = document.getElementById('modal-cli-confirm');
+    const isEn = (typeof _getLanguage === 'function' && _getLanguage() === 'en')
+      || (typeof getLanguage === 'function' && getLanguage() === 'en');
+    if (!modal) {
+      const ok = typeof window !== 'undefined' && typeof window.confirm === 'function'
+        ? window.confirm(`${payload.title || 'CLI Confirmation'}\n\n${payload.detail || ''}`)
+        : false;
+      const firstPrimary = payload.options?.find(o => o.style === 'primary')?.id || payload.options?.[0]?.id || 'accept';
+      return ok ? { decision: firstPrimary, choice: firstPrimary } : { decision: 'cancel', choice: 'cancel' };
+    }
+
+    const titleEl = document.getElementById('cli-confirm-title');
+    const badgeEl = document.getElementById('cli-confirm-agent-badge');
+    const kindEl = document.getElementById('cli-confirm-kind-label');
+    const detailEl = document.getElementById('cli-confirm-detail');
+    const cwdWrap = document.getElementById('cli-confirm-cwd-wrap');
+    const cwdEl = document.getElementById('cli-confirm-cwd');
+    const cmdWrap = document.getElementById('cli-confirm-command-wrap');
+    const cmdEl = document.getElementById('cli-confirm-command');
+    const filesWrap = document.getElementById('cli-confirm-files-wrap');
+    const filesEl = document.getElementById('cli-confirm-files');
+    const qWrap = document.getElementById('cli-confirm-questions-wrap');
+    const actionsEl = document.getElementById('cli-confirm-actions');
+    const closeBtn = document.getElementById('modal-cli-confirm-close-btn');
+
+    const kindLabels = {
+      command: isEn ? 'Command Execution' : '终端命令执行',
+      fileChange: isEn ? 'File Change' : '文件写入修改',
+      permissions: isEn ? 'Permissions Request' : '沙箱权限申请',
+      userInput: isEn ? 'User Input' : '确认与输入',
+      escalation: isEn ? 'Permission Mode Escalation' : '无头模式权限切换',
+      risk: isEn ? 'Safety Confirmation' : '安全风险确认'
+    };
+
+    if (titleEl) titleEl.textContent = payload.title || (isEn ? 'CLI Confirmation Required' : 'CLI 需要确认授权');
+    if (badgeEl) badgeEl.textContent = String(payload.agent || 'cli').toUpperCase();
+    if (kindEl) kindEl.textContent = kindLabels[payload.kind] || '';
+    if (detailEl) detailEl.textContent = payload.detail || '';
+
+    if (cwdWrap && cwdEl) {
+      cwdWrap.style.display = payload.cwd ? 'block' : 'none';
+      cwdEl.textContent = payload.cwd || '';
+    }
+    if (cmdWrap && cmdEl) {
+      cmdWrap.style.display = payload.command ? 'block' : 'none';
+      cmdEl.textContent = payload.command || '';
+    }
+    if (filesWrap && filesEl) {
+      const files = Array.isArray(payload.files) ? payload.files : [];
+      filesWrap.style.display = files.length > 0 ? 'block' : 'none';
+      filesEl.innerHTML = files.map(f => `<span class="cli-confirm-file-chip">${escapeHtml(f)}</span>`).join('');
+    }
+
+    const questions = Array.isArray(payload.questions) ? payload.questions : [];
+    if (qWrap) {
+      if (questions.length > 0) {
+        qWrap.style.display = 'block';
+        qWrap.innerHTML = questions.map((q, idx) => {
+          const qId = escapeHtml(q.id || `q_${idx}`);
+          const opts = Array.isArray(q.options) ? q.options : [];
+          const control = opts.length > 0
+            ? `<select class="form-input cli-confirm-q-input" data-qid="${qId}">${opts.map(o => `<option value="${escapeHtml(o.label || o)}">${escapeHtml(o.label || o)}</option>`).join('')}</select>`
+            : `<input type="text" class="form-input cli-confirm-q-input" data-qid="${qId}" placeholder="${escapeHtml(q.header || '')}">`;
+          return `<div class="cli-confirm-question"><div class="cli-confirm-label">${escapeHtml(q.header || q.question || '')}</div>${q.question ? `<div style="font-size:12px;margin-bottom:6px;">${escapeHtml(q.question)}</div>` : ''}${control}</div>`;
+        }).join('');
+      } else {
+        qWrap.style.display = 'none';
+        qWrap.innerHTML = '';
+      }
+    }
+
+    return new Promise((resolve) => {
+      let finished = false;
+      const finish = (result) => {
+        if (finished) return;
+        finished = true;
+        modal.style.display = 'none';
+        this._dismissActiveCliConfirm = null;
+        document.removeEventListener('keydown', onKeyDown);
+        resolve(result);
+      };
+
+      const onKeyDown = (e) => {
+        if (e.key === 'Escape') finish({ decision: 'cancel', choice: 'cancel' });
+      };
+      document.addEventListener('keydown', onKeyDown);
+      this._dismissActiveCliConfirm = () => finish({ decision: 'cancel', choice: 'cancel' });
+      if (closeBtn) closeBtn.onclick = () => finish({ decision: 'cancel', choice: 'cancel' });
+
+      if (actionsEl) {
+        if (questions.length > 0) {
+          actionsEl.innerHTML = `
+            <button type="button" class="btn" data-choice="cancel">${isEn ? 'Cancel' : '取消'}</button>
+            <button type="button" class="btn btn-primary" data-choice="submit">${isEn ? 'Submit' : '提交确认'}</button>
+          `;
+          actionsEl.querySelectorAll('button').forEach(btn => {
+            btn.onclick = () => {
+              if (btn.dataset.choice === 'cancel') {
+                finish({ decision: 'cancel', choice: 'cancel' });
+                return;
+              }
+              const answers = {};
+              qWrap?.querySelectorAll('.cli-confirm-q-input').forEach(el => {
+                const qid = el.dataset.qid;
+                if (qid) answers[qid] = { answers: [el.value] };
+              });
+              finish({ decision: 'accept', choice: 'accept', answers });
+            };
+          });
+        } else {
+          const opts = Array.isArray(payload.options) && payload.options.length > 0
+            ? payload.options
+            : [
+                { id: 'accept', label: isEn ? 'Allow Once' : '允许本次', style: 'primary' },
+                { id: 'decline', label: isEn ? 'Decline' : '拒绝', style: 'secondary' }
+              ];
+          actionsEl.innerHTML = opts.map(opt => {
+            const cls = opt.style === 'primary'
+              ? 'btn btn-primary'
+              : (opt.style === 'danger' ? 'btn btn-danger-outline' : 'btn');
+            return `<button type="button" class="${cls}" data-choice="${escapeHtml(opt.id)}">${escapeHtml(opt.label)}</button>`;
+          }).join('');
+          actionsEl.querySelectorAll('button').forEach(btn => {
+            btn.onclick = () => finish({ decision: btn.dataset.choice, choice: btn.dataset.choice });
+          });
+        }
+      }
+
+      modal.style.display = 'flex';
+    });
+  }
+
   async sendChatMessage(pending = null) {
     if (this._chatSending) return;
     const isEn = (typeof _getLanguage === 'function' && _getLanguage() === 'en') || (typeof getLanguage === 'function' && getLanguage() === 'en');
     const tr = (k, fallback) => (typeof _t === 'function' ? _t(k) : fallback);
     const inputContent = document.getElementById('input-chat-content');
-    const request = pending || {
+    const explicitPending = pending && typeof pending.content === 'string' ? pending : null;
+    const request = explicitPending || {
       content: inputContent?.value?.trim(),
       agent: document.getElementById('chat-param-agent')?.value || 'antigravity',
       model: document.getElementById('chat-param-model')?.value || undefined,
@@ -3905,9 +4088,43 @@ class AgentTaskBoardApp {
       chatId: this.activeChatId
     };
     if (!request.content) return;
-    if (!pending && inputContent) {
+
+    if (!explicitPending && inputContent) {
       inputContent.value = '';
     }
+
+    const effectivePermission = request.permission
+      || this.activeChatMeta?.permission
+      || this.settings?.agentDefaults?.[request.agent]?.permission
+      || '';
+    if (effectivePermission === 'auto' && !request.riskConfirmed && this.settings?.allowAutoApprovalDefault !== true) {
+      const choice = await this.showCliConfirmDialog({
+        kind: 'risk',
+        agent: request.agent,
+        title: isEn ? 'Confirm High-Risk Auto Approval' : '⚠️ 高危自动批准模式确认',
+        detail: isEn
+          ? 'The selected "auto" permission lets the CLI edit files and execute commands without asking for per-action approval. Continue?'
+          : '当前选择了 auto（全部自动批准）权限，CLI 将在不弹窗确认的情况下直接执行命令和修改文件。是否继续？',
+        options: [
+          { id: 'auto', label: isEn ? 'Confirm Auto Mode' : '确认以 auto 模式执行', style: 'danger' },
+          { id: 'accept-edits', label: isEn ? 'Switch to accept-edits' : '改用 accept-edits 模式', style: 'primary' },
+          { id: 'cancel', label: isEn ? 'Cancel' : '取消发送', style: 'secondary' }
+        ]
+      });
+      if (choice?.choice === 'auto') {
+        request.riskConfirmed = true;
+      } else if (choice?.choice === 'accept-edits') {
+        request.permission = 'accept-edits';
+        const permSel = document.getElementById('chat-param-permission');
+        if (permSel) permSel.value = 'accept-edits';
+      } else {
+        if (!explicitPending && inputContent && !inputContent.value) {
+          inputContent.value = request.content;
+        }
+        return;
+      }
+    }
+
     const statusInd = document.getElementById('chat-status-indicator');
     const stopBtn = document.getElementById('btn-chat-stop');
     const sendBtn = document.getElementById('btn-chat-send');
@@ -3925,11 +4142,21 @@ class AgentTaskBoardApp {
     const controller = new AbortController();
     this.chatRequestController = controller;
     let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 315000);
+    let pausedConfirm = false;
+    let timer = null;
+    const armTimer = () => {
+      if (timer) clearTimeout(timer);
+      if (pausedConfirm) return;
+      timer = setTimeout(() => { timedOut = true; controller.abort(); }, 315000);
+    };
+    armTimer();
+
     const retryAfterLogin = () => {
-      if (inputContent && !pending) inputContent.value = request.content;
+      if (inputContent && !explicitPending) inputContent.value = request.content;
       this.showAuthModal(() => this.sendChatMessage(request));
     };
+
+    let liveBubble = null;
     try {
       if (!request.chatId) {
         if (statusInd) statusInd.textContent = isEn ? 'Creating session...' : '正在创建会话...';
@@ -3973,55 +4200,303 @@ class AgentTaskBoardApp {
         notice(isEn ? `Generated task card ${saved.card.cardId}, waiting for ${request.agent} reply.` : `已生成待启动任务卡片 ${saved.card.cardId}，现在等待 ${request.agent} 回复。`);
         showToast(isEn ? `Generated task card ${saved.card.cardId}` : `已生成任务卡片 ${saved.card.cardId}`);
       }
-      if (statusInd) statusInd.textContent = isEn ? `⏳ Waiting for ${request.agent} reply (up to 5 mins)...` : `⏳ 等待 ${request.agent} 回复（最长约 5 分钟）...`;
+      if (statusInd) statusInd.textContent = isEn ? `⏳ Streaming ${request.agent} reply...` : `⏳ 正在实时接收 ${request.agent} 执行与回复...`;
       if (stopBtn) stopBtn.style.display = 'inline-block';
       const res = await fetch(`/api/chats/${encodeURIComponent(request.chatId)}/messages`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'text/event-stream'
+        },
         signal: controller.signal,
         body: JSON.stringify({
-          content: request.content, agent: request.agent, model: request.model,
-          effort: request.effort, permission: request.permission, generateCard: false
+          content: request.content,
+          agent: request.agent,
+          model: request.model,
+          effort: request.effort,
+          permission: request.permission,
+          riskConfirmed: Boolean(request.riskConfirmed),
+          generateCard: false
         })
       });
       if (res.status === 401 || res.status === 403) { retryAfterLogin(); return; }
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || (isEn ? 'Execution error' : '执行出错'));
 
-      const assistBubble = document.createElement('div');
-      assistBubble.className = 'chat-message-item assistant';
-      let assistHtml = renderMarkdown(data.assistantMessage?.content || '');
+      const contentType = res.headers?.get?.('content-type') || '';
+      if (!contentType.includes('text/event-stream') || !res.body?.getReader) {
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || (isEn ? 'Execution error' : '执行出错'));
 
-      if (data.card) {
-        assistHtml += `
-          <div style="margin-top: 10px; padding: 8px 10px; background: var(--bg-card); border-left: 3px solid var(--primary); border-radius: 4px; font-size: 12px;">
-            📄 <strong>${isEn ? 'Task card created' : '已固化为任务卡片'}</strong>：<code>${escapeHtml(data.card.cardId)}</code>
+        const assistBubble = document.createElement('div');
+        assistBubble.className = 'chat-message-item assistant';
+        let assistHtml = renderMarkdown(data.assistantMessage?.content || '');
+        if (data.card) {
+          assistHtml += `
+            <div style="margin-top: 10px; padding: 8px 10px; background: var(--bg-card); border-left: 3px solid var(--primary); border-radius: 4px; font-size: 12px;">
+              📄 <strong>${isEn ? 'Task card created' : '已固化为任务卡片'}</strong>：<code>${escapeHtml(data.card.cardId)}</code>
+            </div>
+          `;
+        }
+        assistBubble.innerHTML = `
+          <div class="chat-bubble">${assistHtml}</div>
+          <div class="chat-bubble-meta">
+            <span>${isEn ? 'Agent Assistant' : 'Agent 助手'}</span>
+            <span>${tr('time.justNow', isEn ? 'just now' : '刚刚')}</span>
+            ${data.contextMode === 'history' ? `<span style="color: #f59e0b;">(${isEn ? 'History Stitched Context' : '历史拼接上下文'})</span>` : ''}
           </div>
         `;
+        container?.appendChild(assistBubble);
+        if (container) container.scrollTop = container.scrollHeight;
+        if (data.card) {
+          showToast(isEn ? `Generated task card ${data.card.cardId}` : `已生成任务卡片 ${data.card.cardId}`);
+        }
+        return;
       }
 
-      assistBubble.innerHTML = `
-        <div class="chat-bubble">${assistHtml}</div>
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        throw new Error(errText || (isEn ? 'Streaming connection failed' : '流式连接失败'));
+      }
+
+      liveBubble = document.createElement('div');
+      liveBubble.className = 'chat-message-item assistant';
+      liveBubble.innerHTML = `
+        <div class="chat-bubble">
+          <details class="chat-live-trace" open>
+            <summary class="chat-trace-summary">
+              <span class="chat-trace-dot"></span>
+              <span class="chat-trace-heading">${isEn ? 'CLI Execution Trace' : 'CLI 实时执行过程'}</span>
+              <span class="chat-trace-count"></span>
+            </summary>
+            <div class="chat-trace-list"></div>
+          </details>
+          <div class="chat-live-answer"><span style="color: var(--text-muted); font-size: 12px;">${isEn ? 'Waiting for CLI output...' : '正在启动 CLI，等待实时输出...'}</span></div>
+          <div class="chat-live-card-slot"></div>
+        </div>
         <div class="chat-bubble-meta">
           <span>${isEn ? 'Agent Assistant' : 'Agent 助手'}</span>
-          <span>${tr('time.justNow', isEn ? 'just now' : '刚刚')}</span>
-          ${data.contextMode === 'history' ? `<span style="color: #f59e0b;">(${isEn ? 'History Stitched Context' : '历史拼接上下文'})</span>` : ''}
+          <span class="chat-live-time">${isEn ? 'streaming...' : '实时生成中...'}</span>
         </div>
       `;
-      container.appendChild(assistBubble);
-      container.scrollTop = container.scrollHeight;
+      container?.appendChild(liveBubble);
+      if (container) container.scrollTop = container.scrollHeight;
 
-      if (data.card) {
-        showToast(isEn ? `Generated task card ${data.card.cardId}` : `已生成任务卡片 ${data.card.cardId}`);
+      const traceDetails = liveBubble.querySelector('.chat-live-trace');
+      const traceDot = liveBubble.querySelector('.chat-trace-dot');
+      const traceHeading = liveBubble.querySelector('.chat-trace-heading');
+      const traceCountEl = liveBubble.querySelector('.chat-trace-count');
+      const traceListEl = liveBubble.querySelector('.chat-trace-list');
+      const liveAnswerEl = liveBubble.querySelector('.chat-live-answer');
+      const liveCardSlot = liveBubble.querySelector('.chat-live-card-slot');
+      const metaEl = liveBubble.querySelector('.chat-bubble-meta');
+
+      const traceItems = new Map();
+      const answerBuckets = new Map();
+      let traceCount = 0;
+
+      liveBubble._hasAnswer = () => answerBuckets.size > 0;
+
+      const scrollToBottom = () => {
+        if (container) container.scrollTop = container.scrollHeight;
+      };
+
+      const renderLiveAnswer = () => {
+        const combined = Array.from(answerBuckets.values()).join('');
+        if (!combined || !liveAnswerEl) return;
+        liveAnswerEl.innerHTML = renderMarkdown(combined);
+        scrollToBottom();
+      };
+
+      const upsertTraceEntry = (key, html, extraClass = '') => {
+        if (!traceListEl) return;
+        let el = key ? traceItems.get(key) : null;
+        if (!el) {
+          el = document.createElement('div');
+          el.className = `chat-trace-entry ${extraClass}`.trim();
+          traceListEl.appendChild(el);
+          if (key) traceItems.set(key, el);
+          traceCount += 1;
+          if (traceCountEl) traceCountEl.textContent = isEn ? `${traceCount} steps` : `${traceCount} 步`;
+        } else if (extraClass) {
+          el.className = `chat-trace-entry ${extraClass}`.trim();
+        }
+        el.innerHTML = html;
+        traceListEl.scrollTop = traceListEl.scrollHeight;
+        scrollToBottom();
+      };
+
+      const appendChunkEvent = (chunk) => {
+        if (!chunk || typeof chunk !== 'object') return;
+        armTimer();
+        const kind = chunk.kind || 'raw';
+        if (kind === 'delta') {
+          const bucket = chunk.itemId || '_default';
+          const prev = answerBuckets.get(bucket) || '';
+          answerBuckets.set(bucket, chunk.replace ? String(chunk.text || '') : `${prev}${String(chunk.text || '')}`);
+          renderLiveAnswer();
+          if (statusInd) statusInd.textContent = isEn ? '✍️ Receiving reply...' : '✍️ 正在实时生成回复...';
+          return;
+        }
+        if (kind === 'thought') {
+          const id = chunk.itemId ? `thought:${chunk.itemId}` : null;
+          const prev = id ? (traceItems.get(id)?.dataset?.rawText || '') : '';
+          const full = chunk.replace ? String(chunk.text || '') : `${prev}${String(chunk.text || '')}`;
+          const key = id || `thought:${traceCount}`;
+          upsertTraceEntry(key, `<div class="chat-trace-entry-head">💭 ${isEn ? 'Thinking' : '思考过程'}</div><div>${escapeHtml(full)}</div>`, 'kind-thought');
+          const el = traceItems.get(key);
+          if (el) el.dataset.rawText = full;
+          return;
+        }
+        if (kind === 'tool') {
+          const st = chunk.status || 'active';
+          const icon = st === 'error' ? '❌' : (st === 'done' ? '✅' : '🔧');
+          const key = chunk.itemId ? `tool:${chunk.itemId}` : null;
+          const detailHtml = chunk.detail ? `<pre class="chat-trace-entry-output">${escapeHtml(chunk.detail)}</pre>` : '';
+          upsertTraceEntry(
+            key,
+            `<div class="chat-trace-entry-head">${icon} ${escapeHtml(chunk.title || (isEn ? 'Tool Call' : '工具执行'))}</div>${detailHtml}`,
+            `kind-tool status-${st}`
+          );
+          if (statusInd && chunk.title) statusInd.textContent = `${icon} ${chunk.title}`;
+          return;
+        }
+        if (kind === 'tool_output' && chunk.itemId && chunk.text) {
+          const el = traceItems.get(`tool:${chunk.itemId}`);
+          if (el) {
+            let pre = el.querySelector('.chat-trace-entry-output');
+            if (!pre) {
+              pre = document.createElement('pre');
+              pre.className = 'chat-trace-entry-output';
+              el.appendChild(pre);
+            }
+            pre.textContent = (pre.textContent + chunk.text).slice(-4000);
+            traceListEl.scrollTop = traceListEl.scrollHeight;
+          }
+          return;
+        }
+        if (kind === 'status' && chunk.text) {
+          if (statusInd) statusInd.textContent = chunk.text;
+          upsertTraceEntry(null, `<span>• ${escapeHtml(chunk.text)}</span>`, chunk.stderr ? 'is-stderr' : '');
+          return;
+        }
+        if (chunk.text) {
+          upsertTraceEntry(null, `<span>${escapeHtml(chunk.text)}</span>`, chunk.stderr ? 'is-stderr' : '');
+        }
+      };
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let sseBuffer = '';
+      let finalResult = null;
+      let streamError = null;
+
+      const processSseFrame = async (rawFrame) => {
+        const lines = rawFrame.split(/\r?\n/);
+        let eventName = 'message';
+        const dataLines = [];
+        for (const line of lines) {
+          if (!line || line.startsWith(':')) continue;
+          if (line.startsWith('event:')) eventName = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+        }
+        if (dataLines.length === 0) return;
+        let payload = null;
+        try { payload = JSON.parse(dataLines.join('\n')); } catch { payload = { text: dataLines.join('\n') }; }
+
+        if (eventName === 'chunk') {
+          appendChunkEvent(payload);
+        } else if (eventName === 'confirm') {
+          pausedConfirm = true;
+          if (timer) clearTimeout(timer);
+          if (statusInd) statusInd.textContent = isEn ? '⚠️ Waiting for your confirmation...' : '⚠️ 等待您的授权确认...';
+          upsertTraceEntry(
+            null,
+            `<div class="chat-trace-entry-head">⚠️ ${escapeHtml(payload.title || (isEn ? 'Confirmation requested' : '请求用户确认'))}</div>`,
+            'kind-tool'
+          );
+          const choice = await this.showCliConfirmDialog(payload);
+          pausedConfirm = false;
+          armTimer();
+          if (!controller.signal.aborted && payload.confirmId) {
+            await fetch(`/api/chats/${encodeURIComponent(request.chatId)}/confirm`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              signal: controller.signal,
+              body: JSON.stringify({
+                confirmId: payload.confirmId,
+                decision: choice?.decision || choice?.choice || 'cancel',
+                choice: choice?.choice || choice?.decision || 'cancel',
+                answers: choice?.answers
+              })
+            }).catch(() => {});
+          }
+        } else if (eventName === 'result') {
+          finalResult = payload;
+        } else if (eventName === 'error') {
+          streamError = payload?.error || (isEn ? 'Execution error' : '执行出错');
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        sseBuffer += decoder.decode(value, { stream: true });
+        const frames = sseBuffer.split(/\r?\n\r?\n/);
+        sseBuffer = frames.pop() ?? '';
+        for (const frame of frames) {
+          if (frame.trim()) await processSseFrame(frame);
+        }
       }
+      if (sseBuffer.trim()) {
+        await processSseFrame(sseBuffer);
+      }
+
+      if (streamError) {
+        throw new Error(streamError);
+      }
+
+      const finalText = finalResult?.assistantMessage?.content || Array.from(answerBuckets.values()).join('');
+      if (liveAnswerEl && finalText) {
+        liveAnswerEl.innerHTML = renderMarkdown(finalText);
+      }
+      if (finalResult?.card && liveCardSlot) {
+        liveCardSlot.innerHTML = `
+          <div style="margin-top: 10px; padding: 8px 10px; background: var(--bg-card); border-left: 3px solid var(--primary); border-radius: 4px; font-size: 12px;">
+            📄 <strong>${isEn ? 'Task card created' : '已固化为任务卡片'}</strong>：<code>${escapeHtml(finalResult.card.cardId)}</code>
+          </div>
+        `;
+        showToast(isEn ? `Generated task card ${finalResult.card.cardId}` : `已生成任务卡片 ${finalResult.card.cardId}`);
+      }
+      if (traceDot) traceDot.classList.add('done');
+      if (traceHeading) traceHeading.textContent = isEn ? 'CLI Execution Trace' : 'CLI 执行过程';
+      if (traceDetails) {
+        if (traceCount === 0) traceDetails.style.display = 'none';
+        else traceDetails.open = false;
+      }
+      if (metaEl) {
+        metaEl.innerHTML = `
+          <span>${isEn ? 'Agent Assistant' : 'Agent 助手'}</span>
+          <span>${tr('time.justNow', isEn ? 'just now' : '刚刚')}</span>
+          ${finalResult?.contextMode === 'history' ? `<span style="color: #f59e0b;">(${isEn ? 'History Stitched Context' : '历史拼接上下文'})</span>` : ''}
+        `;
+      }
+      if (finalResult?.snapshot) this.handleSnapshot(finalResult.snapshot);
+      scrollToBottom();
     } catch (error) {
+      if (liveBubble) {
+        const dot = liveBubble.querySelector('.chat-trace-dot');
+        if (dot) dot.classList.add('error');
+        if (typeof liveBubble._hasAnswer === 'function' && !liveBubble._hasAnswer()) {
+          liveBubble.remove();
+        }
+      }
       const message = error.name === 'AbortError'
         ? (timedOut ? (isEn ? 'Timeout waiting for reply, please check agent status' : '等待回复超时，请检查 Agent 状态后重试') : (isEn ? 'Chat execution stopped' : '本次对话已停止'))
         : error.message || (isEn ? 'Network error, please retry' : '网络请求异常，请重试');
       notice(`❌ ${message}${request.card ? (isEn ? '; generated task card kept as pending.' : '；已生成的任务卡片保留为待启动。') : ''}`, true);
       showToast(message);
     } finally {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
+      if (typeof this._dismissActiveCliConfirm === 'function') this._dismissActiveCliConfirm();
       this._chatSending = false;
       this.updateWorkspaceTabStatus?.();
       if (this.chatRequestController === controller) this.chatRequestController = null;
@@ -4034,6 +4509,7 @@ class AgentTaskBoardApp {
   }
 
   async stopChatExecution() {
+    if (typeof this._dismissActiveCliConfirm === 'function') this._dismissActiveCliConfirm();
     this.chatRequestController?.abort();
     if (!this.activeChatId) return;
     const isEn = _getLanguage() === 'en';
@@ -4591,6 +5067,7 @@ class AgentTaskBoardApp {
             <button type="button" id="btn-task-exec-fetch-models" class="btn btn-sm" style="white-space: nowrap;">获取模型列表</button>
           </div>
           <datalist id="task-exec-models-datalist"></datalist>
+          <div id="task-exec-model-pills" class="agent-model-pills"></div>
         </div>
 
         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
@@ -4748,13 +5225,22 @@ class AgentTaskBoardApp {
         fetchModelsBtn.disabled = true;
         fetchModelsBtn.textContent = '⏳ 获取中...';
         try {
-          const models = await this.fetchAgentModels(agentId);
+          const models = await this.fetchAgentModels(agentId, true);
           if (!agentSel?.isConnected || agentSel.value !== agentId) return;
           const datalist = document.getElementById('task-exec-models-datalist');
           if (datalist) {
             datalist.innerHTML = models.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label || m.id)}</option>`).join('');
           }
-          if (models.length > 0 && !modelInp.value) modelInp.value = models[0].id;
+          const curVal = modelInp?.value?.trim() || '';
+          if (models.length > 0 && (!curVal || !models.some(m => m.id === curVal))) {
+            modelInp.value = models[0].id;
+          }
+          this.renderModelPills(
+            document.getElementById('task-exec-model-pills'),
+            modelInp,
+            models,
+            () => updatePreviewAndRisk()
+          );
           updatePreviewAndRisk();
           showToast(`已获取到 ${models.length} 个推荐模型`);
         } catch {
@@ -5164,18 +5650,50 @@ class AgentTaskBoardApp {
       claude: { model: 'claude-3-7-sonnet-20250219', effort: '', permission: 'ask' }
     };
 
-    const loadModelSuggestions = async (agentId, showNotification = false) => {
+    const loadModelSuggestions = async (agentId, showNotification = false, replaceIfStale = false, refresh = false) => {
+      const hintEl = document.getElementById('agent-model-hint');
+      if (hintEl && !hintEl.textContent) {
+        hintEl.textContent = _getLanguage() === 'en' ? '⏳ Fetching models from CLI...' : '⏳ 正在获取可用模型列表...';
+      }
       try {
-        const models = await this.fetchAgentModels(agentId);
+        const models = await this.fetchAgentModels(agentId, refresh);
         if (sel.value !== agentId) return [];
         const datalist = document.getElementById('agent-model-suggestions');
         if (datalist) {
           datalist.innerHTML = models.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label || m.id)}</option>`).join('');
         }
+        const curModel = modelInp.value.trim();
+        const hasLiveCli = models.some(m => m?.source === 'cli');
+        const legacyDefault = standardDefaults[agentId]?.model || '';
+        const shouldAutoReplace = models.length > 0 && (
+          !curModel
+          || (replaceIfStale && !models.some(m => m.id === curModel))
+          || (hasLiveCli && curModel === legacyDefault && !models.some(m => m.id === curModel))
+        );
+        if (shouldAutoReplace) {
+          modelInp.value = models[0].id;
+          this.saveCurrentAgentDefaultInputs();
+        }
+        const pillsEl = document.getElementById('agent-model-pills');
+        const hintEl = document.getElementById('agent-model-hint');
+        this.renderModelPills(pillsEl, modelInp, models, () => {
+          syncDefaultEffort();
+          this.saveCurrentAgentDefaultInputs();
+        });
+        if (hintEl) {
+          const isEn = _getLanguage() === 'en';
+          const sourceText = hasLiveCli
+            ? (isEn ? `Live CLI models (${models.length}) — click a pill to apply:` : `已从 CLI 实时获取 ${models.length} 个可用模型（点击直接选用）：`)
+            : (models.some(m => m?.source === 'config' || m?.source === 'catalog')
+              ? (isEn ? `Loaded ${models.length} local config/catalog models:` : `已从本地配置加载 ${models.length} 个模型（点击直接选用）：`)
+              : (isEn ? `Suggested built-in models (${models.length}):` : `候选模型列表（${models.length} 项，点击直接选用）：`));
+          hintEl.textContent = models.length > 0 ? sourceText : '';
+        }
         syncDefaultEffort();
         if (showNotification) {
           const preview = models.slice(0, 3).map(m => m.id).join('、');
-          showToast(`已获取到 ${models.length} 个推荐模型${preview ? `（如 ${preview} 等）` : ''}`);
+          const appliedNote = shouldAutoReplace ? `，已选用 ${models[0].id}` : '';
+          showToast(`已获取到 ${models.length} 个模型${preview ? `（${preview}${models.length > 3 ? ' 等' : ''}）` : ''}${appliedNote}`);
         }
         return models;
       } catch {
@@ -5197,6 +5715,10 @@ class AgentTaskBoardApp {
       modelInp.value = def.model ?? '';
       effortInp.value = def.effort ?? '';
       permInp.value = def.permission ?? '';
+      const hintEl = document.getElementById('agent-model-hint');
+      const pillsEl = document.getElementById('agent-model-pills');
+      if (hintEl) hintEl.textContent = '';
+      if (pillsEl) pillsEl.innerHTML = '';
       syncDefaultEffort();
       loadModelSuggestions(agentId);
     };
@@ -5211,6 +5733,13 @@ class AgentTaskBoardApp {
     }
 
     modelInp.oninput = () => {
+      const pillsEl = document.getElementById('agent-model-pills');
+      if (pillsEl) {
+        const val = modelInp.value.trim();
+        pillsEl.querySelectorAll('.agent-model-pill').forEach(el => {
+          el.classList.toggle('active', (el.dataset.modelId || '') === val);
+        });
+      }
       syncDefaultEffort();
       this.saveCurrentAgentDefaultInputs();
     };
@@ -5226,14 +5755,7 @@ class AgentTaskBoardApp {
         fetchBtn.disabled = true;
         fetchBtn.textContent = '⏳ 获取中...';
         try {
-          const models = await loadModelSuggestions(agentId, true);
-          if (models.length > 0 && !modelInp.value) {
-            modelInp.value = models[0].id;
-            syncDefaultEffort();
-            this.saveCurrentAgentDefaultInputs();
-          }
-          modelInp.focus();
-          modelInp.select();
+          await loadModelSuggestions(agentId, true, true, true);
         } finally {
           fetchBtn.disabled = false;
           fetchBtn.textContent = '获取模型列表';

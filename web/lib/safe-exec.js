@@ -1,4 +1,5 @@
 import { spawn, execFile } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -626,6 +627,38 @@ export async function safeExec(command, args = [], options = {}) {
         }, timeoutMs);
       }
 
+      const onChunk = typeof options.onChunk === 'function' ? options.onChunk : null;
+      const streamStates = onChunk
+        ? {
+            stdout: { decoder: new StringDecoder('utf8'), partial: '' },
+            stderr: { decoder: new StringDecoder('utf8'), partial: '' }
+          }
+        : null;
+
+      function emitStreamLines(channel, stderr, chunk) {
+        if (!onChunk || !streamStates) return;
+        const state = streamStates[channel];
+        state.partial += state.decoder.write(chunk);
+        const lines = state.partial.split('\n');
+        state.partial = lines.pop() ?? '';
+        for (const raw of lines) {
+          const text = raw.replace(/\r$/, '');
+          if (!text) continue;
+          try { onChunk({ stderr, text }); } catch {}
+        }
+      }
+
+      function flushStreamRemainder(channel, stderr) {
+        if (!onChunk || !streamStates) return;
+        const state = streamStates[channel];
+        state.partial += state.decoder.end();
+        const rem = state.partial.replace(/\r$/, '');
+        state.partial = '';
+        if (rem) {
+          try { onChunk({ stderr, text: rem }); } catch {}
+        }
+      }
+
       function handleChunk(chunk, targetArray) {
         if (truncated) return;
 
@@ -643,11 +676,17 @@ export async function safeExec(command, args = [], options = {}) {
       }
 
       if (child.stdout) {
-        child.stdout.on('data', (chunk) => handleChunk(chunk, stdoutChunks));
+        child.stdout.on('data', (chunk) => {
+          handleChunk(chunk, stdoutChunks);
+          emitStreamLines('stdout', false, chunk);
+        });
       }
 
       if (child.stderr) {
-        child.stderr.on('data', (chunk) => handleChunk(chunk, stderrChunks));
+        child.stderr.on('data', (chunk) => {
+          handleChunk(chunk, stderrChunks);
+          emitStreamLines('stderr', true, chunk);
+        });
       }
 
       child.on('error', (err) => {
@@ -659,6 +698,8 @@ export async function safeExec(command, args = [], options = {}) {
       child.on('close', (code, signal) => {
         if (timer) clearTimeout(timer);
         options.signal?.removeEventListener('abort', cancel);
+        flushStreamRemainder('stdout', false);
+        flushStreamRemainder('stderr', true);
 
         const stdoutBuf = Buffer.concat(stdoutChunks);
         const stderrBuf = Buffer.concat(stderrChunks);

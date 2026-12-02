@@ -149,22 +149,45 @@ pub(crate) async fn execute(request: Request) -> Result<Output> {
     tokio::task::spawn_blocking(move||run(request)).await.map_err(|_|Error::new(500,"进程执行线程失败"))?
 }
 
+pub(crate) fn prepared_command(
+    command: &str,
+    whitelist: &[String],
+    args: Vec<String>,
+    cwd: &Path,
+    extra_env: &BTreeMap<String,String>,
+    multiline: bool,
+) -> Result<Command> {
+    validate_args(&args, multiline)?;
+    if !permitted(command, whitelist) { return Err(Error::invalid("可执行文件不在白名单内")); }
+    let path = find(command).ok_or_else(||Error::invalid("未找到 CLI 可执行文件"))?;
+    let (program, argv) = executable(path, args)?;
+    let mut cmd = Command::new(program);
+    cmd.args(argv).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).env_clear();
+    for (key, value) in env::vars_os() {
+        if key.to_str().is_some_and(|key| ENVIRONMENT.iter().any(|name| name.eq_ignore_ascii_case(key))
+            && !key.starts_with("AGENT_TASK_")) {
+            cmd.env(key, value);
+        }
+    }
+    for (key, value) in extra_env {
+        if ENVIRONMENT.iter().any(|name| name.eq_ignore_ascii_case(key)) {
+            cmd.env(key, value);
+        }
+    }
+    process_tree::configure(&mut cmd);
+    Ok(cmd)
+}
+
 fn run(request: Request) -> Result<Output> {
-    validate_args(&request.args,request.multiline)?;
-    if !permitted(&request.command,&request.whitelist) { return Err(Error::invalid("可执行文件不在白名单内")); }
     if request.cancel.is_cancelled() { return Err(Error::new(409,"操作已取消")); }
-    let path=find(&request.command).ok_or_else(||Error::invalid("未找到 CLI 可执行文件"))?;
-    let (program,args)=executable(path,request.args)?;
-    let mut command=Command::new(program);
-    command.args(args).current_dir(&request.cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).env_clear();
-    for (key,value) in env::vars_os() {
-        if key.to_str().is_some_and(|key|ENVIRONMENT.iter().any(|name|name.eq_ignore_ascii_case(key))
-            && !key.starts_with("AGENT_TASK_")) { command.env(key,value); }
-    }
-    for (key,value) in &request.env {
-        if ENVIRONMENT.iter().any(|name|name.eq_ignore_ascii_case(key)) { command.env(key,value); }
-    }
-    process_tree::configure(&mut command);
+    let mut command = prepared_command(
+        &request.command,
+        &request.whitelist,
+        request.args,
+        &request.cwd,
+        &request.env,
+        request.multiline,
+    )?;
     let mut child=command.spawn().map_err(|_|Error::new(500,"无法启动 CLI 进程"))?;
     #[cfg(windows)]
     let job=match process_tree::Job::attach(&child) {

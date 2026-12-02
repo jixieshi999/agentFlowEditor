@@ -7,6 +7,7 @@ import {
   extractVersion,
   selectBestWindowsPath,
   detectAgent,
+  parseAgyModelsOutput,
   AgentRegistryService,
   DEFAULT_AGENTS
 } from '../lib/agents.js';
@@ -461,5 +462,55 @@ describe('Agent API HTTP Endpoints Integration Tests', () => {
 
     const geminiModels = await service.listModels('gemini');
     assert.ok(geminiModels.some(m => m.id.includes('gemini-2.5-pro')));
+  });
+
+  test('parseAgyModelsOutput and listModels fetch live agy CLI models without stale factory default', async () => {
+    const parsed = parseAgyModelsOutput('Fetching available models...\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n');
+    assert.deepEqual(parsed.map(m => m.id), ['gemini-4-hydrogen-high', 'gemini-4-hydrogen-low']);
+
+    let modelCalls = 0;
+    let passedTimeout = null;
+    const mockSettingsStore = {
+      load: () => ({
+        agentDefaults: {
+          antigravity: { model: 'gemini-3.8-flash-high', effort: 'high', permission: 'ask' }
+        }
+      })
+    };
+    const mockSafeExec = async (cmd, args, opts) => {
+      if (cmd.includes('where') || cmd.includes('which')) {
+        return { exitCode: 0, stdout: 'C:\\tools\\agy.exe\n', stderr: '', timedOut: false };
+      }
+      if (args[0] === '--version') {
+        return { exitCode: 0, stdout: '1.4.9\n', stderr: '', timedOut: false };
+      }
+      if (args[0] === 'models') {
+        modelCalls += 1;
+        passedTimeout = opts.timeout;
+        return {
+          exitCode: 0,
+          stdout: 'gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\ngemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n',
+          stderr: 'Fetching available models...\n',
+          timedOut: false
+        };
+      }
+      return { exitCode: 1, stdout: '', stderr: '', timedOut: false };
+    };
+
+    const service = new AgentRegistryService({ safeExecFn: mockSafeExec, settingsStore: mockSettingsStore, platform: 'win32' });
+    const models = await service.listModels('antigravity');
+    assert.equal(modelCalls, 1);
+    assert.ok(passedTimeout >= 20000);
+    assert.equal(models[0].id, 'gemini-4-hydrogen-high');
+    assert.equal(models[0].source, 'cli');
+    assert.equal(models.some(m => m.id === 'gemini-3.8-flash-high'), false);
+
+    // Cached within TTL
+    await service.listModels('antigravity');
+    assert.equal(modelCalls, 1);
+
+    // Forced refresh invokes CLI again
+    await service.listModels('antigravity', { refresh: true });
+    assert.equal(modelCalls, 2);
   });
 });

@@ -377,6 +377,10 @@ async fn handle(app:&Arc<HttpApp>,peer:SocketAddr,route:&str,params:HashMap<Stri
             let stopped=app.chats.stop(&root,id);
             json!({"success":true,"stopped":stopped,"message":if stopped{"已发送停止指令"}else{"该会话当前无正在执行的命令"}})
         }
+        (Method::POST,"/api/chats/{id}/confirm")=>{
+            app.chats.confirm(&root,id,&body)?;
+            json!({"success":true})
+        }
         (Method::GET,"/api/agents") | (Method::POST,"/api/agents/detect")=>{
             let (agents,winget)=app.detect_agents(!read).await;
             let mut result=json!({"success":true,"agents":agents,"winget":winget,
@@ -387,7 +391,10 @@ async fn handle(app:&Arc<HttpApp>,peer:SocketAddr,route:&str,params:HashMap<Stri
             }
             result
         }
-        (Method::GET,"/api/agents/{id}/models")=>json!({"success":true,"models":agents::models(id,&settings)?}),
+        (Method::GET,"/api/agents/{id}/models")=>{
+            let refresh=query.get("refresh").is_some_and(|v|v=="1"||v=="true");
+            json!({"success":true,"models":agents::models_with_refresh(id,&settings,refresh).await?})
+        }
         (Method::POST,"/api/agents/{id}/path")=>{
             if !local {return Err(Error::new(403,"仅能在本机设置 CLI 路径"));}
             let agent=agents::get(id)?;
@@ -459,8 +466,8 @@ async fn handle(app:&Arc<HttpApp>,peer:SocketAddr,route:&str,params:HashMap<Stri
 
 fn chat_stream(app:Arc<HttpApp>,root:PathBuf,id:String,body:Value,settings:Value)->Response {
     let cancel=app.monitor.shutdown.child_token();
-    let (wire,receiver)=tokio::sync::mpsc::channel::<Event>(64);
-    let (chunks,mut incoming)=tokio::sync::mpsc::channel::<crate::safe_exec::Chunk>(64);
+    let (wire,receiver)=tokio::sync::mpsc::channel::<Event>(256);
+    let (chunks,mut incoming)=tokio::sync::mpsc::channel::<crate::chat_stream_parser::StreamEvent>(256);
     let forward=wire.clone();
     let disconnected=cancel.clone();
     tokio::spawn(async move {
@@ -468,8 +475,12 @@ fn chat_stream(app:Arc<HttpApp>,root:PathBuf,id:String,body:Value,settings:Value
             tokio::select! {
                 _=forward.closed()=>{disconnected.cancel();break;}
                 next=incoming.recv()=>{
-                    let Some(chunk)=next else {break;};
-                    if forward.send(Event::default().event("chunk").data(json!({"text":chunk.text,"stderr":chunk.stderr}).to_string())).await.is_err() {
+                    let Some(ev)=next else {break;};
+                    let sse = match ev {
+                        crate::chat_stream_parser::StreamEvent::Chunk(val) => Event::default().event("chunk").data(val.to_string()),
+                        crate::chat_stream_parser::StreamEvent::Confirm(val) => Event::default().event("confirm").data(val.to_string()),
+                    };
+                    if forward.send(sse).await.is_err() {
                         disconnected.cancel();break;
                     }
                 }
@@ -640,6 +651,7 @@ const ROUTES: &[(&str, MethodFilter)] = &[
     ("/api/chats/{id}/cards",MethodFilter::POST),
     ("/api/chats/{id}/messages",MethodFilter::POST),
     ("/api/chats/{id}/stop",MethodFilter::POST),
+    ("/api/chats/{id}/confirm",MethodFilter::POST),
     ("/api/tasks/{id}/contract",MethodFilter::PUT),
     ("/api/tasks/{id}/runs",MethodFilter::GET),
     ("/api/tasks/{id}/start",MethodFilter::POST),

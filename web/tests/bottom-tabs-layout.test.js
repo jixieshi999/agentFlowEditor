@@ -146,7 +146,11 @@ function createAppFixture({ fetchFn = async () => ({ ok: true, json: async () =>
     onLanguageChange,
     applyTranslations,
     fetch: fetchFn,
-    confirm: () => true
+    confirm: () => true,
+    AbortController,
+    TextDecoder,
+    setTimeout,
+    clearTimeout
   });
 
   App.prototype.init = () => {};
@@ -749,5 +753,190 @@ describe('Bottom Dual-Tab Workspace Layout & Sync Tests', () => {
     const rowHtml = app.renderTaskTableRowHtml(runningTask);
     assert.match(rowHtml, /class="task-feedback-footer is-table tone-running"/);
     assert.match(rowHtml, /2\/4 · 50%/);
+  });
+
+  test('HTML/CSS include model pills, live CLI trace, and interactive CLI confirm modal', () => {
+    const html = fs.readFileSync(htmlPath, 'utf8');
+    const css = fs.readFileSync(cssPath, 'utf8');
+    assert.match(html, /id="agent-model-pills"/);
+    assert.match(html, /id="agent-model-hint"/);
+    assert.match(html, /id="modal-cli-confirm"/);
+    assert.match(html, /id="cli-confirm-command"/);
+    assert.match(html, /id="cli-confirm-actions"/);
+    assert.match(css, /\.agent-model-pill\.active/);
+    assert.match(css, /\.chat-live-trace/);
+    assert.match(css, /\.cli-confirm-box/);
+  });
+
+  test('sendChatMessage confirms auto risk, renders live SSE trace/deltas, and posts mid-turn confirm response', async () => {
+    const requests = [];
+    const createdNodes = [];
+    const miniNode = () => {
+      const n = makeNode('dyn');
+      const kids = [];
+      n.appendChild = (child) => { kids.push(child); return child; };
+      n.remove = () => {};
+      n.querySelectorAll = () => [];
+      n.querySelector = (sel) => {
+        if (!n._subs) {
+          n._subs = {
+            '.chat-live-trace': miniNode(),
+            '.chat-trace-dot': miniNode(),
+            '.chat-trace-heading': miniNode(),
+            '.chat-trace-count': miniNode(),
+            '.chat-trace-list': miniNode(),
+            '.chat-live-answer': miniNode(),
+            '.chat-live-card-slot': miniNode(),
+            '.chat-bubble-meta': miniNode()
+          };
+        }
+        return n._subs[sel] || null;
+      };
+      return n;
+    };
+
+    const encoder = new TextEncoder();
+    const ssePayloads = [
+      `event: chunk\ndata: ${JSON.stringify({ kind: 'thought', itemId: 't1', text: '正在分析问题' })}\n\n`,
+      `event: chunk\ndata: ${JSON.stringify({ kind: 'tool', itemId: 'c1', title: '执行命令: ls', status: 'active' })}\n\n`,
+      `event: confirm\ndata: ${JSON.stringify({ confirmId: 'cfm-1', kind: 'command', title: '确认执行 ls', command: 'ls' })}\n\n`,
+      `event: chunk\ndata: ${JSON.stringify({ kind: 'delta', itemId: 'a1', text: '流式最终答复' })}\n\n`,
+      `event: result\ndata: ${JSON.stringify({ success: true, assistantMessage: { content: '流式最终答复' }, contextMode: 'native' })}\n\n`
+    ];
+
+    const { app, nodes } = createAppFixture({
+      extraDoc: {
+        createElement: () => {
+          const el = miniNode();
+          createdNodes.push(el);
+          return el;
+        }
+      },
+      fetchFn: async (url, init = {}) => {
+        const body = init.body ? JSON.parse(init.body) : null;
+        requests.push({ url, headers: init.headers || {}, body });
+        if (url === '/api/chats/c-live/messages') {
+          let idx = 0;
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'text/event-stream' : null) },
+            body: {
+              getReader: () => ({
+                read: async () => {
+                  if (idx < ssePayloads.length) {
+                    return { done: false, value: encoder.encode(ssePayloads[idx++]) };
+                  }
+                  return { done: true, value: undefined };
+                }
+              })
+            }
+          };
+        }
+        if (url === '/api/chats/c-live/confirm') {
+          return { ok: true, status: 200, json: async () => ({ success: true }) };
+        }
+        if (url === '/api/chats') {
+          return { ok: true, status: 200, json: async () => ({ chats: [] }) };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      }
+    });
+
+    const containerEl = miniNode();
+    nodes.set('chat-messages-container', containerEl);
+    nodes.get('input-chat-content').focus = () => {};
+    app.activeChatId = 'c-live';
+    app.settings = { allowAutoApprovalDefault: false };
+    nodes.get('input-chat-content').value = '请执行并回复';
+    nodes.get('chat-param-agent').value = 'codex';
+    nodes.get('chat-param-permission').value = 'auto';
+
+    const confirmCalls = [];
+    app.showCliConfirmDialog = async (payload) => {
+      confirmCalls.push(payload);
+      if (payload.kind === 'risk') return { decision: 'auto', choice: 'auto' };
+      return { decision: 'acceptForSession', choice: 'acceptForSession' };
+    };
+
+    await app.sendChatMessage();
+
+    assert.equal(confirmCalls.length, 2);
+    assert.equal(confirmCalls[0].kind, 'risk');
+    assert.equal(confirmCalls[1].command, 'ls');
+
+    const msgReq = requests.find(r => r.url === '/api/chats/c-live/messages');
+    assert.ok(msgReq);
+    assert.equal(msgReq.headers.Accept, 'text/event-stream');
+    assert.equal(msgReq.body.riskConfirmed, true);
+
+    const cfmReq = requests.find(r => r.url === '/api/chats/c-live/confirm');
+    assert.ok(cfmReq);
+    assert.equal(cfmReq.body.confirmId, 'cfm-1');
+    assert.equal(cfmReq.body.decision, 'acceptForSession');
+
+    const streamBubble = createdNodes.find(n => n._subs && n._subs['.chat-live-answer'].innerHTML === '流式最终答复');
+    assert.ok(streamBubble);
+    assert.equal(streamBubble._subs['.chat-trace-dot'].classList.contains('done'), true);
+    assert.equal(nodes.get('input-chat-content').value, '');
+  });
+
+  test('setupChatPanel sends on Enter, preserves Shift+Enter/IME newlines, and clears input immediately', async () => {
+    const keydownListeners = [];
+    const { app, nodes } = createAppFixture({
+      extraDoc: {
+        createElement: () => makeNode('dyn')
+      },
+      fetchFn: async (url) => {
+        if (url === '/api/chats/c-enter/messages') {
+          return { ok: true, status: 200, json: async () => ({ success: true, assistantMessage: { content: 'ok' } }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ chats: [] }) };
+      }
+    });
+
+    const inputEl = nodes.get('input-chat-content');
+    inputEl.focus = () => {};
+    inputEl.addEventListener = (type, fn) => {
+      if (type === 'keydown') keydownListeners.push(fn);
+    };
+    nodes.get('chat-messages-container').appendChild = () => {};
+    const sendBtn = makeNode('btn-chat-send');
+    sendBtn.disabled = false;
+    nodes.set('btn-chat-send', sendBtn);
+    app.activeChatId = 'c-enter';
+
+    app.setupChatPanel();
+    assert.equal(keydownListeners.length, 1);
+    const onKeyDown = keydownListeners[0];
+
+    // Shift+Enter inserts newline without sending
+    let prevented = false;
+    inputEl.value = '第一行';
+    onKeyDown({ key: 'Enter', shiftKey: true, isComposing: false, preventDefault() { prevented = true; } });
+    assert.equal(prevented, false);
+    assert.equal(inputEl.value, '第一行');
+
+    // IME composing Enter does not send
+    onKeyDown({ key: 'Enter', shiftKey: false, isComposing: true, preventDefault() { prevented = true; } });
+    assert.equal(prevented, false);
+    assert.equal(inputEl.value, '第一行');
+
+    // Plain Enter prevents newline, triggers send button, and clears input immediately
+    let observedValueBeforeFetch = null;
+    const origSend = app.sendChatMessage.bind(app);
+    app.sendChatMessage = async () => {
+      const p = origSend();
+      observedValueBeforeFetch = inputEl.value;
+      return p;
+    };
+    let sendPromise;
+    sendBtn.onclick = () => { sendPromise = app.sendChatMessage(); };
+    onKeyDown({ key: 'Enter', shiftKey: false, isComposing: false, preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(observedValueBeforeFetch, '');
+    assert.equal(inputEl.value, '');
+    await sendPromise;
+    assert.equal(inputEl.value, '');
   });
 });

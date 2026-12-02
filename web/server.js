@@ -305,7 +305,8 @@ export function createServer(options = {}) {
   // GET /api/agents/:id/models - 获取 Agent 建议模型列表（只读）
   app.get('/api/agents/:id/models', async (req, res) => {
     try {
-      const models = await agentService.listModels(req.params.id);
+      const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const models = await agentService.listModels(req.params.id, { refresh });
       res.json({ success: true, models });
     } catch (err) {
       res.status(err.statusCode || 500).json({ error: err.message || '获取模型列表失败' });
@@ -1135,13 +1136,71 @@ export function createServer(options = {}) {
     } catch (error) { res.status(400).json({ error: error.message || '生成任务卡片失败' }); }
   });
 
-  // POST /api/chats/:id/messages - 发送消息并触发 Agent CLI（需口令鉴权）
+  // POST /api/chats/:id/messages - 发送消息并触发 Agent CLI（支持 SSE 流式与交互确认，需口令鉴权）
   app.post('/api/chats/:id/messages', requireAuth, async (req, res) => {
+    const wantsSse = String(req.headers.accept || '').includes('text/event-stream');
+    let heartbeat = null;
     res.once('close', () => {
+      if (heartbeat) {
+        clearInterval(heartbeat);
+        heartbeat = null;
+      }
       if (!res.writableEnded) chatService.stopChat(req.params.id);
     });
+
+    if (!wantsSse) {
+      try {
+        const { content, agent, model, effort, permission, generateCard, autoTrigger, riskConfirmed } = req.body || {};
+        const result = await chatService.sendMessage(currentSettings.workDirectory, req.params.id, {
+          content,
+          agent,
+          model,
+          effort,
+          permission,
+          generateCard: Boolean(generateCard),
+          autoTrigger: autoTrigger !== undefined ? Boolean(autoTrigger) : true,
+          riskConfirmed: Boolean(riskConfirmed)
+        });
+
+        if (generateCard) {
+          await monitor.refresh();
+        }
+
+        res.json({
+          success: true,
+          ...result,
+          snapshot: monitor.currentSnapshot
+        });
+      } catch (err) {
+        const status = err.status || 400;
+        res.status(status).json({ error: err.message || '发送消息失败' });
+      }
+      return;
+    }
+
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+    const sendEvent = (eventName, payload) => {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    heartbeat = setInterval(() => {
+      if (res.writableEnded || res.destroyed) {
+        clearInterval(heartbeat);
+        heartbeat = null;
+        return;
+      }
+      res.write(': ping\n\n');
+    }, 15000);
+
     try {
-      const { content, agent, model, effort, permission, generateCard, autoTrigger } = req.body || {};
+      const { content, agent, model, effort, permission, generateCard, autoTrigger, riskConfirmed } = req.body || {};
       const result = await chatService.sendMessage(currentSettings.workDirectory, req.params.id, {
         content,
         agent,
@@ -1149,21 +1208,46 @@ export function createServer(options = {}) {
         effort,
         permission,
         generateCard: Boolean(generateCard),
-        autoTrigger: autoTrigger !== undefined ? Boolean(autoTrigger) : true
+        autoTrigger: autoTrigger !== undefined ? Boolean(autoTrigger) : true,
+        riskConfirmed: Boolean(riskConfirmed),
+        stream: true,
+        onChunk: (chunk) => sendEvent('chunk', chunk),
+        onConfirm: (confirmPayload) => sendEvent('confirm', confirmPayload)
       });
 
       if (generateCard) {
         await monitor.refresh();
       }
 
-      res.json({
+      sendEvent('result', {
         success: true,
         ...result,
         snapshot: monitor.currentSnapshot
       });
     } catch (err) {
-      const status = err.status || 400;
-      res.status(status).json({ error: err.message || '发送消息失败' });
+      sendEvent('error', {
+        error: err.message || '发送消息失败',
+        status: err.status || 400
+      });
+    } finally {
+      if (heartbeat) {
+        clearInterval(heartbeat);
+        heartbeat = null;
+      }
+      if (!res.writableEnded) res.end();
+    }
+  });
+
+  // POST /api/chats/:id/confirm - 向正在等待确认的会话 CLI 提交用户授权决定（需口令鉴权）
+  app.post('/api/chats/:id/confirm', requireAuth, (req, res) => {
+    try {
+      const accepted = chatService.confirmAction(req.params.id, req.body || {});
+      if (!accepted) {
+        return res.status(404).json({ error: '未找到对应的待确认操作或操作已超时' });
+      }
+      res.json({ success: true });
+    } catch (err) {
+      res.status(400).json({ error: err.message || '提交确认失败' });
     }
   });
 

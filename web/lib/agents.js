@@ -303,6 +303,27 @@ export async function checkWingetAvailable(options = {}) {
 }
 
 /**
+ * 解析 antigravity (`agy models`) CLI 输出的可用模型列表
+ */
+export function parseAgyModelsOutput(stdout) {
+  if (!stdout || typeof stdout !== 'string') return [];
+  const lines = stdout.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  const models = [];
+  for (const line of lines) {
+    const lower = line.toLowerCase();
+    if (lower.startsWith('fetching') || lower.startsWith('error:') || lower.startsWith('warning:')) continue;
+    const parts = line.split(/\t|\s{2,}/);
+    const id = parts[0]?.trim();
+    if (!id || !/^[a-zA-Z0-9._:/-]+$/.test(id)) continue;
+    const label = parts[1]?.trim() || id;
+    if (!models.some(m => m.id === id)) {
+      models.push({ id, label, source: 'cli' });
+    }
+  }
+  return models;
+}
+
+/**
  * Agent 注册表与检测服务管理类
  */
 export class AgentRegistryService {
@@ -313,6 +334,7 @@ export class AgentRegistryService {
     this.timeoutMs = options.timeoutMs || 4000;
     this.platform = options.platform || process.platform;
     this.cache = new Map();
+    this.modelsCache = new Map();
     this.lastDetectedAt = null;
     this.isDetecting = false;
 
@@ -610,7 +632,7 @@ export class AgentRegistryService {
   /**
    * 获取指定 Agent 的模型候选建议列表
    */
-  async listModels(agentId) {
+  async listModels(agentId, options = {}) {
     const agent = this.registry.find(a => a.id === agentId || (agentId === 'agy' && a.id === 'antigravity'));
     if (!agent) {
       const err = new Error(`未找到 ID 为 "${agentId}" 的 Agent`);
@@ -618,32 +640,45 @@ export class AgentRegistryService {
       throw err;
     }
 
-    const detected = this.cache.get(agent.id) || await this.detectOne(agent.id);
-    const cmd = detected.path || agent.command;
+    const refresh = options?.refresh === true;
+    const settings = this.settingsStore ? this.settingsStore.load() : {};
+    const customModel = settings?.agentDefaults?.[agent.id]?.model || '';
 
-    // 如果是 antigravity (agy) 并且已安装，调用 agy models 获取模型列表
-    if ((agent.id === 'antigravity' || agentId === 'agy') && detected.status === 'installed' && cmd) {
+    if (agent.id === 'antigravity' || agentId === 'agy') {
+      const cached = !refresh ? this.modelsCache.get('antigravity') : null;
+      if (cached && (Date.now() - cached.at) < 60_000) {
+        const list = cached.models.map(m => ({ ...m }));
+        if (customModel && customModel !== 'gemini-3.8-flash-high' && !list.some(m => m.id === customModel)) {
+          list.push({ id: customModel, label: customModel, source: 'setting' });
+        }
+        return list;
+      }
+    }
+
+    let detected = this.cache.get(agent.id);
+    if (!detected || (refresh && detected.status !== 'installed')) {
+      detected = await this.detectOne(agent.id);
+    }
+    const cmd = detected?.path || agent.command;
+
+    // 如果是 antigravity (agy) 且可执行文件可用，调用 agy models 获取最新实时模型列表
+    if ((agent.id === 'antigravity' || agentId === 'agy') && cmd && detected?.status !== 'not_installed') {
       try {
-        const settings = this.settingsStore ? this.settingsStore.load() : {};
         const proxyEnv = buildProxyEnv(settings);
-        const res = await this.safeExec(cmd, ['models'], {
+        const res = await this.safeExecFn(cmd, ['models'], {
           env: proxyEnv,
-          whitelist: [cmd, 'agy', 'agy.exe'],
-          timeoutMs: 5000
+          whitelist: [cmd, 'agy', 'agy.exe', 'agy.cmd', 'agy.bat'],
+          timeout: 25000
         });
         if (res.exitCode === 0 && res.stdout) {
-          const lines = res.stdout.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-          const models = [];
-          for (const line of lines) {
-            if (line.toLowerCase().startsWith('fetching')) continue;
-            const parts = line.split(/\t|\s{2,}/);
-            const id = parts[0]?.trim();
-            const label = parts[1]?.trim() || id;
-            if (id && !models.some(m => m.id === id)) {
-              models.push({ id, label });
+          const models = parseAgyModelsOutput(res.stdout);
+          if (models.length > 0) {
+            this.modelsCache.set('antigravity', { at: Date.now(), models: models.map(m => ({ ...m })) });
+            if (customModel && customModel !== 'gemini-3.8-flash-high' && !models.some(m => m.id === customModel)) {
+              models.push({ id: customModel, label: customModel, source: 'setting' });
             }
+            return models;
           }
-          if (models.length > 0) return models;
         }
       } catch {}
     }
@@ -653,12 +688,12 @@ export class AgentRegistryService {
     // 默认内置建议模型列表
     if (agent.id === 'antigravity' || agentId === 'agy') {
       return [
-        { id: 'gemini-3.8-flash-high', label: 'Gemini 3.8 Flash (High)' },
-        { id: 'gemini-3.8-flash-medium', label: 'Gemini 3.8 Flash (Medium)' },
-        { id: 'gemini-3.8-flash-low', label: 'Gemini 3.8 Flash (Low)' },
-        { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6 (Thinking)' },
-        { id: 'claude-opus-4-6-thinking', label: 'Claude Opus 4.6 (Thinking)' },
-        { id: 'gpt-oss-120b-medium', label: 'GPT-OSS 120B (Medium)' }
+        { id: 'gemini-3.8-flash-high', label: 'Gemini 3.8 Flash (High)', source: 'fallback' },
+        { id: 'gemini-3.8-flash-medium', label: 'Gemini 3.8 Flash (Medium)', source: 'fallback' },
+        { id: 'gemini-3.8-flash-low', label: 'Gemini 3.8 Flash (Low)', source: 'fallback' },
+        { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6 (Thinking)', source: 'fallback' },
+        { id: 'claude-opus-4-6-thinking', label: 'Claude Opus 4.6 (Thinking)', source: 'fallback' },
+        { id: 'gpt-oss-120b-medium', label: 'GPT-OSS 120B (Medium)', source: 'fallback' }
       ];
     }
     if (agent.id === 'gemini') {

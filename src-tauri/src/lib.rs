@@ -5,6 +5,8 @@ mod card_parser;
 mod chain_store;
 mod chat_service;
 mod chat_store;
+mod chat_stream_parser;
+mod codex_app_server;
 mod command_writer;
 mod feedback_parser;
 mod http_server;
