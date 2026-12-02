@@ -179,6 +179,9 @@ export class ChatStore {
     if (message.contextMode) {
       msgObj.contextMode = message.contextMode;
     }
+    if (message.trace && typeof message.trace === 'object') {
+      msgObj.trace = message.trace;
+    }
 
     // 大文件防护：若文件大于 5MB，进行修剪
     const stat = fs.statSync(filePath);

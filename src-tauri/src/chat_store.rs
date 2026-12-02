@@ -78,10 +78,15 @@ pub(crate) fn update(root:&Path,chat:&str,patch:&Value)->Result<Value> {
 }
 
 pub(crate) fn message(root:&Path,chat:&str,role:&str,content:&str,context:Option<&str>)->Result<Value> {
+    message_with_trace(root, chat, role, content, context, None)
+}
+
+pub(crate) fn message_with_trace(root:&Path,chat:&str,role:&str,content:&str,context:Option<&str>,trace:Option<Value>)->Result<Value> {
     let mut data=get(root,chat)?;
     let at=files::now();
     let mut item=json!({"type":"message","id":format!("msg-{}",uuid::Uuid::new_v4()),"role":role,"content":content,"time":at});
     if let Some(context)=context { item["contextMode"]=json!(context); }
+    if let Some(trace)=trace.filter(|v| v.is_object()) { item["trace"]=trace; }
     if fs::metadata(path(root,chat)?)?.len()>=5*1024*1024 {
         let remove=data.messages.len().saturating_sub(100);
         data.messages.drain(..remove);

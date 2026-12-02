@@ -609,25 +609,42 @@ export async function safeExec(command, args = [], options = {}) {
 
       // Timeout timer
       const timeoutMs = options.timeout !== undefined ? options.timeout : DEFAULT_TIMEOUT_MS;
+      const onChunk = typeof options.onChunk === 'function' ? options.onChunk : null;
+      const useIdleTimeout = Boolean(onChunk || options.idleTimeout);
       let timer = null;
+      let maxTimer = null;
+      const clearTimers = () => {
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (maxTimer) { clearTimeout(maxTimer); maxTimer = null; }
+      };
+      const triggerTimeout = () => {
+        timedOut = true;
+        clearTimers();
+        killProcessTree(child.pid);
+        try {
+          child.kill('SIGKILL');
+        } catch {}
+      };
+      const armIdleTimer = () => {
+        if (!(timeoutMs > 0)) return;
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(triggerTimeout, timeoutMs);
+      };
       const cancel = () => {
         aborted = true;
+        clearTimers();
         killProcessTree(child.pid);
       };
       options.signal?.addEventListener('abort', cancel, { once: true });
       if (options.signal?.aborted) cancel();
       try { options.onSpawn?.({ pid: child.pid }); } catch (error) { cancel(); reject(error); }
       if (timeoutMs > 0) {
-        timer = setTimeout(() => {
-          timedOut = true;
-          killProcessTree(child.pid);
-          try {
-            child.kill('SIGKILL');
-          } catch {}
-        }, timeoutMs);
+        armIdleTimer();
+        if (useIdleTimeout) {
+          const capMs = Math.min(Math.max(timeoutMs * 3, timeoutMs), 3600_000);
+          maxTimer = setTimeout(triggerTimeout, capMs);
+        }
       }
-
-      const onChunk = typeof options.onChunk === 'function' ? options.onChunk : null;
       const streamStates = onChunk
         ? {
             stdout: { decoder: new StringDecoder('utf8'), partial: '' },
@@ -677,6 +694,7 @@ export async function safeExec(command, args = [], options = {}) {
 
       if (child.stdout) {
         child.stdout.on('data', (chunk) => {
+          if (useIdleTimeout) armIdleTimer();
           handleChunk(chunk, stdoutChunks);
           emitStreamLines('stdout', false, chunk);
         });
@@ -684,19 +702,20 @@ export async function safeExec(command, args = [], options = {}) {
 
       if (child.stderr) {
         child.stderr.on('data', (chunk) => {
+          if (useIdleTimeout) armIdleTimer();
           handleChunk(chunk, stderrChunks);
           emitStreamLines('stderr', true, chunk);
         });
       }
 
       child.on('error', (err) => {
-        if (timer) clearTimeout(timer);
+        clearTimers();
         options.signal?.removeEventListener('abort', cancel);
         reject(err);
       });
 
       child.on('close', (code, signal) => {
-        if (timer) clearTimeout(timer);
+        clearTimers();
         options.signal?.removeEventListener('abort', cancel);
         flushStreamRemainder('stdout', false);
         flushStreamRemainder('stderr', true);

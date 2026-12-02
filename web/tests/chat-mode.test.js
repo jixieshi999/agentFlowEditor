@@ -835,4 +835,62 @@ rl.on('line', (line) => {
     const okJson = await okRes.json();
     assert.equal(okJson.assistantMessage.content, 'HTTP Mock 响应');
   });
+
+  test('sendMessage catches mid-turn agy stall after thought and persists structured trace JSON in JSONL', async () => {
+    const localChatStore = serverInstance.chatService.chatStore;
+    const svc = serverInstance.chatService;
+    const origSafeExec = svc.safeExecFn;
+    const meta = localChatStore.create(tmpWorkDir, { agent: 'antigravity', permission: 'ask' });
+    let attempt = 0;
+    const { safeExec } = await import('../lib/safe-exec.js');
+    svc.safeExecFn = async (exec, args, opts) => {
+      attempt += 1;
+      if (attempt === 1) {
+        const script = [
+          'console.log(JSON.stringify({event:"init",conversation_id:"agy-mid-stall",init:{permission_mode:"request-review"}}));',
+          'console.log(JSON.stringify({event:"step_update",step_update:{step_index:1,state:"DONE",step_type:"thought",text_delta:"Thinking before tool"}}));',
+          'setTimeout(()=>{}, 5000);'
+        ].join(' ');
+        return safeExec('node', ['-e', script], { ...opts, whitelist: ['node'] });
+      }
+      const okScript = [
+        'console.log(JSON.stringify({event:"init",conversation_id:"agy-mid-stall",init:{permission_mode:"accept-edits"}}));',
+        'console.log(JSON.stringify({event:"step_update",step_update:{step_index:1,state:"DONE",step_type:"thought",text_delta:"Analyzed repo"}}));',
+        'console.log(JSON.stringify({event:"step_update",step_update:{step_index:2,state:"DONE",step_type:"command_execution",tool_name:"run_command",command:"npm test"}}));',
+        'console.log(JSON.stringify({event:"result",result:{conversation_id:"agy-mid-stall",status:"SUCCESS",response:"已持久化过程与内容",usage:{input_tokens:120,output_tokens:30,total_tokens:150}}}));'
+      ].join(' ');
+      return safeExec('node', ['-e', okScript], { ...opts, whitelist: ['node'] });
+    };
+
+    try {
+      const confirms = [];
+      const res = await svc.sendMessage(tmpWorkDir, meta.id, {
+        content: '执行测试并保留过程',
+        stream: true,
+        agyStallTimeoutMs: 80,
+        onChunk: () => {},
+        onConfirm: (payload) => {
+          confirms.push(payload);
+          setTimeout(() => svc.confirmAction(meta.id, { confirmId: payload.confirmId, decision: 'accept-edits' }), 15);
+        }
+      });
+
+      assert.equal(res.success, true);
+      assert.equal(confirms.length, 1);
+      assert.equal(confirms[0].kind, 'escalation');
+      assert.ok(res.assistantMessage.trace);
+      assert.equal(res.assistantMessage.trace.agent, 'antigravity');
+      assert.equal(res.assistantMessage.trace.usage.totalTokens, 150);
+      assert.ok(res.assistantMessage.trace.steps.some(s => s.kind === 'thought' && s.text.includes('Analyzed repo')));
+      assert.ok(res.assistantMessage.trace.steps.some(s => s.kind === 'tool' && s.title === 'run_command' && s.status === 'done'));
+
+      const persisted = localChatStore.get(tmpWorkDir, meta.id);
+      const savedAssistant = persisted.messages.at(-1);
+      assert.equal(savedAssistant.content, '已持久化过程与内容');
+      assert.equal(savedAssistant.trace.usage.totalTokens, 150);
+      assert.equal(savedAssistant.trace.steps.length, res.assistantMessage.trace.steps.length);
+    } finally {
+      svc.safeExecFn = origSafeExec;
+    }
+  });
 });

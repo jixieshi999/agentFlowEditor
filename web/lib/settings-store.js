@@ -62,6 +62,7 @@ export class SettingsStore {
       maxConcurrentTasks: 5,
       taskMaxRetries: 0,
       taskRetryDelaySeconds: 5,
+      chatTimeoutSeconds: 600,
       proxyEnabled: false,
       httpProxy: '',
       httpsProxy: '',
@@ -312,6 +313,9 @@ export class SettingsStore {
       maxConcurrentTasks: raw.maxConcurrentTasks,
       taskMaxRetries: raw.taskMaxRetries,
       taskRetryDelaySeconds: raw.taskRetryDelaySeconds,
+      chatTimeoutSeconds: raw.chatTimeoutSeconds !== undefined && Number.isFinite(Number(raw.chatTimeoutSeconds))
+        ? Math.min(3600, Math.max(30, Math.round(Number(raw.chatTimeoutSeconds))))
+        : 600,
       proxyEnabled,
       httpProxy,
       httpsProxy,

@@ -112,10 +112,11 @@ impl ChatService {
         let fallback=history(&chat.messages,content);
         let mut proxy=settings_store::proxy_env(settings);
         proxy.insert("GEMINI_CLI_TRUST_WORKSPACE".into(),"true".into());
-        let timeout_secs = settings["chatTimeoutSeconds"].as_u64().unwrap_or(300).clamp(10,1800);
+        let timeout_secs = settings["chatTimeoutSeconds"].as_u64().unwrap_or(600).clamp(30,3600);
         let mut context=if session.is_none() && !chat.messages.is_empty() {"history"} else {"native"};
+        let turn_started = std::time::Instant::now();
 
-        let result_tuple: Result<(String, Option<String>)> = loop {
+        let result_tuple: Result<(String, Option<String>, Option<Value>)> = loop {
             if agent == "codex" && stream.is_some() {
                 let prompt = if session.is_some() { content } else { &fallback };
                 let app_res = codex_app_server::run(
@@ -151,7 +152,7 @@ impl ChatService {
                         } else {
                             out.stdout
                         };
-                        break Ok((text, out.session_id.or(session.clone())));
+                        break Ok((text, out.session_id.or(session.clone()), out.trace));
                     }
                     Err(e) => break Err(e),
                 }
@@ -179,7 +180,7 @@ impl ChatService {
             if stream.is_none() {
                 let output = safe_exec::execute(request).await;
                 match output {
-                    Ok(output) if output.code==Some(0) => break Ok(decode_reply(agent, &output.stdout, &output.stderr)),
+                    Ok(output) if output.code==Some(0) => break Ok(chat_stream_parser::decode_reply_with_trace(agent, &output.stdout, &output.stderr, turn_started.elapsed().as_millis() as u64)),
                     Ok(output) if output.cancelled => break Err(Error::new(409,"会话已停止")),
                     Ok(output) if output.timed_out => break Err(Error::new(408,"会话执行超时")),
                     Ok(output) if session.is_some() && (stale_session(&output.stderr) || stale_session(&output.stdout)) => {
@@ -195,12 +196,13 @@ impl ChatService {
                 let (stall_tx, mut stall_rx) = mpsc::channel::<Value>(2);
                 let is_agy_ask = agent == "antigravity"
                     && matches!(effective["permission"].as_str(), None | Some("") | Some("ask"));
-                let mut stall_armed = false;
+                let mut stall_armed = is_agy_ask;
                 let mut stall_prompted = false;
+                let mut raw_open = true;
                 let mut restart_permission: Option<String> = None;
                 let mut cancel_reason: Option<Error> = None;
 
-                let stall_sleep = tokio::time::sleep(Duration::from_secs(22));
+                let stall_sleep = tokio::time::sleep(Duration::from_secs(35));
                 tokio::pin!(stall_sleep);
                 let exec_fut = safe_exec::execute(request);
                 tokio::pin!(exec_fut);
@@ -209,21 +211,26 @@ impl ChatService {
                     tokio::select! {
                         biased;
                         res = &mut exec_fut => break res,
-                        raw = raw_rx.recv() => {
-                            if let Some(chunk) = raw {
-                                for normalized in parser.feed_line(&chunk.text, chunk.stderr) {
-                                    let _ = ui_tx.send(StreamEvent::Chunk(normalized)).await;
+                        raw = raw_rx.recv(), if raw_open => {
+                            match raw {
+                                Some(chunk) => {
+                                    for normalized in parser.feed_line(&chunk.text, chunk.stderr) {
+                                        let _ = ui_tx.send(StreamEvent::Chunk(normalized)).await;
+                                    }
+                                    if parser.saw_result {
+                                        stall_armed = false;
+                                    } else if is_agy_ask && !stall_prompted {
+                                        stall_armed = true;
+                                        let secs = if parser.saw_init { 25 } else { 35 };
+                                        stall_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(secs));
+                                    }
                                 }
-                                if is_agy_ask && parser.saw_init && !parser.saw_response_activity && !stall_armed {
-                                    stall_armed = true;
-                                    stall_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(22));
-                                }
-                                if parser.saw_response_activity {
-                                    stall_armed = false;
+                                None => {
+                                    raw_open = false;
                                 }
                             }
                         }
-                        _ = &mut stall_sleep, if is_agy_ask && stall_armed && !stall_prompted && !parser.saw_response_activity => {
+                        _ = &mut stall_sleep, if is_agy_ask && stall_armed && !stall_prompted && !parser.saw_result => {
                             stall_prompted = true;
                             stall_armed = false;
                             let cid = uuid::Uuid::new_v4().to_string();
@@ -251,7 +258,7 @@ impl ChatService {
                         }
                         ans = stall_rx.recv() => {
                             if let Some(answer) = ans {
-                                if parser.saw_response_activity || cancel.is_cancelled() {
+                                if parser.saw_result || cancel.is_cancelled() {
                                     continue;
                                 }
                                 let choice = answer["decision"].as_str().or_else(|| answer["choice"].as_str()).unwrap_or("wait");
@@ -301,7 +308,8 @@ impl ChatService {
                             }
                             text = "CLI 执行结束，未返回可显示的消息".into();
                         }
-                        break Ok((text, found_sess));
+                        let trace = parser.to_trace(turn_started.elapsed().as_millis() as u64);
+                        break Ok((text, found_sess, trace));
                     }
                     Ok(output) if output.cancelled => break Err(Error::new(409, "会话已停止")),
                     Ok(output) if output.timed_out => break Err(Error::new(408, "会话执行超时")),
@@ -322,15 +330,15 @@ impl ChatService {
             }
         };
 
-        let (assistant, new_session) = match result_tuple {
-            Ok(pair) => pair,
+        let (assistant, new_session, trace) = match result_tuple {
+            Ok(tuple) => tuple,
             Err(error) => {
                 let _ = chat_store::message(root,id,"assistant",&format!("执行出错: {}",error.message),Some(context));
                 return Err(error);
             }
         };
         if let Some(session)=new_session { chat_store::update(root,id,&json!({"cliSessionId":session,"cliSessionAgent":agent}))?; }
-        let assistant=chat_store::message(root,id,"assistant",&assistant,Some(context))?;
+        let assistant=chat_store::message_with_trace(root,id,"assistant",&assistant,Some(context),trace)?;
         let card=if body["generateCard"]==true { Some(create_card(root,id,body,settings)?) } else { None };
         Ok(json!({"success":true,"userMessage":user,"assistantMessage":assistant,"contextMode":context,"card":card}))
     }
@@ -356,6 +364,7 @@ fn stale_session(error:&str)->bool {
             && ["not found", "no such", "expired", "invalid", "unknown", "unrecognized"].iter().any(|&phrase| error.contains(phrase)))
 }
 
+#[cfg(test)]
 fn decode_reply(agent: &str, stdout: &str, stderr: &str) -> (String, Option<String>) {
     chat_stream_parser::decode_reply(agent, stdout, stderr)
 }

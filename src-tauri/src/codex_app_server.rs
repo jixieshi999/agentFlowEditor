@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc::{self, Sender}, oneshot};
 use tokio_util::sync::CancellationToken;
 use crate::{
-    chat_stream_parser::StreamEvent,
+    chat_stream_parser::{StreamEvent, TraceCollector},
     process_tree,
     safe_exec,
     state_files::{Error, Result},
@@ -22,6 +22,14 @@ pub(crate) struct AppServerOutput {
     pub stale_session: bool,
     pub stdout: String,
     pub session_id: Option<String>,
+    pub trace: Option<Value>,
+}
+
+async fn emit_chunk(events: &Option<Sender<StreamEvent>>, trace: &mut TraceCollector, ev: Value) {
+    trace.record_chunk(&ev);
+    if let Some(tx) = events {
+        let _ = tx.send(StreamEvent::Chunk(ev)).await;
+    }
 }
 
 struct ChildGuard {
@@ -299,6 +307,8 @@ pub(crate) async fn run(
     let mut stderr_lines: Vec<String> = Vec::new();
     let mut last_error: Option<String> = None;
     let mut pending_confirm_count: usize = 0;
+    let started_at = tokio::time::Instant::now();
+    let mut trace = TraceCollector::new("codex");
 
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
@@ -316,15 +326,13 @@ pub(crate) async fn run(
                     pending_confirm_count = pending_confirm_count.saturating_sub(1);
                     let result = format_confirm_result(&method, &params, &answer);
                     write_rpc_line(&mut stdin, &json!({"jsonrpc": "2.0", "id": rpc_id, "result": result}))?;
-                    if let Some(tx) = &events {
-                        let label = match answer["decision"].as_str() {
-                            Some("acceptForSession") => "已批准（本会话生效）",
-                            Some("accept") => "已允许本次",
-                            Some("cancel") => "已中止",
-                            _ => "已拒绝",
-                        };
-                        let _ = tx.send(StreamEvent::Chunk(json!({"kind": "status", "text": format!("交互确认完成: {label}")}))).await;
-                    }
+                    let label = match answer["decision"].as_str() {
+                        Some("acceptForSession") => "已批准（本会话生效）",
+                        Some("accept") => "已允许本次",
+                        Some("cancel") => "已中止",
+                        _ => "已拒绝",
+                    };
+                    emit_chunk(&events, &mut trace, json!({"kind": "status", "text": format!("交互确认完成: {label}")})).await;
                     deadline.as_mut().reset(tokio::time::Instant::now() + timeout);
                 }
             }
@@ -338,16 +346,12 @@ pub(crate) async fn run(
                     }
                     Some(PipeMsg::Stderr(line)) => {
                         stderr_lines.push(line.clone());
-                        if let Some(tx) = &events {
-                            let _ = tx.send(StreamEvent::Chunk(json!({"kind": "raw", "stderr": true, "text": line}))).await;
-                        }
+                        emit_chunk(&events, &mut trace, json!({"kind": "raw", "stderr": true, "text": line})).await;
                     }
                     Some(PipeMsg::Stdout(line)) => {
                         deadline.as_mut().reset(tokio::time::Instant::now() + timeout);
                         let Ok(val) = serde_json::from_str::<Value>(&line) else {
-                            if let Some(tx) = &events {
-                                let _ = tx.send(StreamEvent::Chunk(json!({"kind": "raw", "stderr": false, "text": line}))).await;
-                            }
+                            emit_chunk(&events, &mut trace, json!({"kind": "raw", "stderr": false, "text": line})).await;
                             continue;
                         };
 
@@ -362,6 +366,7 @@ pub(crate) async fn run(
                                         stale_session: true,
                                         stdout: String::new(),
                                         session_id: None,
+                                        trace: None,
                                     });
                                 }
                                 return Err(Error::new(400, format!("Codex 执行失败: {err_text}")));
@@ -430,7 +435,7 @@ pub(crate) async fn run(
                             if let Some(tx) = &events {
                                 let title = payload["title"].as_str().unwrap_or("确认授权").to_owned();
                                 pending_confirm_count += 1;
-                                let _ = tx.send(StreamEvent::Chunk(json!({"kind": "status", "text": format!("等待确认: {title}")}))).await;
+                                emit_chunk(&events, &mut trace, json!({"kind": "status", "text": format!("等待确认: {title}")})).await;
                                 let _ = tx.send(StreamEvent::Confirm(payload)).await;
                                 let done_tx = confirm_done_tx.clone();
                                 tokio::spawn(async move {
@@ -454,9 +459,7 @@ pub(crate) async fn run(
                                 }
                             }
                             "turn/started" => {
-                                if let Some(tx) = &events {
-                                    let _ = tx.send(StreamEvent::Chunk(json!({"kind": "status", "text": "Codex 正在分析处理..."}))).await;
-                                }
+                                emit_chunk(&events, &mut trace, json!({"kind": "status", "text": "Codex 正在分析处理..."})).await;
                             }
                             "item/agentMessage/delta" => {
                                 if let Some(delta) = params["delta"].as_str() {
@@ -468,16 +471,12 @@ pub(crate) async fn run(
                             }
                             "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
                                 if let Some(delta) = params["delta"].as_str() {
-                                    if let Some(tx) = &events {
-                                        let _ = tx.send(StreamEvent::Chunk(json!({"kind": "thought", "itemId": params["itemId"], "text": delta}))).await;
-                                    }
+                                    emit_chunk(&events, &mut trace, json!({"kind": "thought", "itemId": params["itemId"], "text": delta})).await;
                                 }
                             }
                             "item/commandExecution/outputDelta" => {
                                 if let Some(delta) = params["delta"].as_str() {
-                                    if let Some(tx) = &events {
-                                        let _ = tx.send(StreamEvent::Chunk(json!({"kind": "tool_output", "itemId": params["itemId"], "text": delta}))).await;
-                                    }
+                                    emit_chunk(&events, &mut trace, json!({"kind": "tool_output", "itemId": params["itemId"], "text": delta})).await;
                                 }
                             }
                             "item/started" | "item/completed" if params["item"].is_object() => {
@@ -491,12 +490,10 @@ pub(crate) async fn run(
                                             .or_else(|| item["command"].as_str().map(str::to_owned))
                                             .unwrap_or_default();
                                         let title = if cmd_str.is_empty() { "执行命令".into() } else { format!("执行命令: {cmd_str}") };
-                                        if let Some(tx) = &events {
-                                            let _ = tx.send(StreamEvent::Chunk(json!({
-                                                "kind": "tool", "itemId": item["id"], "title": title, "status": status,
-                                                "detail": item["aggregatedOutput"].as_str().unwrap_or("")
-                                            }))).await;
-                                        }
+                                        emit_chunk(&events, &mut trace, json!({
+                                            "kind": "tool", "itemId": item["id"], "title": title, "status": status,
+                                            "detail": item["aggregatedOutput"].as_str().unwrap_or("")
+                                        })).await;
                                     }
                                     "fileChange" => {
                                         let changes = item["changes"].as_array().map(|arr| {
@@ -506,11 +503,9 @@ pub(crate) async fn run(
                                                 Some(format!("{k} {p}"))
                                             }).collect::<Vec<_>>().join("\n")
                                         }).unwrap_or_default();
-                                        if let Some(tx) = &events {
-                                            let _ = tx.send(StreamEvent::Chunk(json!({
-                                                "kind": "tool", "itemId": item["id"], "title": "修改工作区文件", "status": status, "detail": changes
-                                            }))).await;
-                                        }
+                                        emit_chunk(&events, &mut trace, json!({
+                                            "kind": "tool", "itemId": item["id"], "title": "修改工作区文件", "status": status, "detail": changes
+                                        })).await;
                                     }
                                     "mcpToolCall" | "dynamicToolCall" => {
                                         let title = format!(
@@ -518,9 +513,7 @@ pub(crate) async fn run(
                                             item["server"].as_str().map(|s| format!("{s}/")).unwrap_or_default(),
                                             item["tool"].as_str().unwrap_or("tool")
                                         );
-                                        if let Some(tx) = &events {
-                                            let _ = tx.send(StreamEvent::Chunk(json!({"kind": "tool", "itemId": item["id"], "title": title, "status": status}))).await;
-                                        }
+                                        emit_chunk(&events, &mut trace, json!({"kind": "tool", "itemId": item["id"], "title": title, "status": status})).await;
                                     }
                                     "reasoning" if done => {
                                         let summary = item["summary"].as_array().into_iter().flatten()
@@ -529,11 +522,9 @@ pub(crate) async fn run(
                                             .collect::<Vec<_>>()
                                             .join("\n");
                                         if !summary.is_empty() {
-                                            if let Some(tx) = &events {
-                                                let _ = tx.send(StreamEvent::Chunk(json!({
-                                                    "kind": "thought", "itemId": item["id"], "text": summary, "status": "done", "replace": true
-                                                }))).await;
-                                            }
+                                            emit_chunk(&events, &mut trace, json!({
+                                                "kind": "thought", "itemId": item["id"], "text": summary, "status": "done", "replace": true
+                                            })).await;
                                         }
                                     }
                                     "agentMessage" if done => {
@@ -549,12 +540,15 @@ pub(crate) async fn run(
                                     _ => {}
                                 }
                             }
+                            "thread/tokenUsage/updated" => {
+                                if params["tokenUsage"]["total"].is_object() {
+                                    trace.set_usage(&params["tokenUsage"]["total"]);
+                                }
+                            }
                             "error" => {
                                 if let Some(msg) = params["error"]["message"].as_str() {
                                     last_error = Some(msg.to_owned());
-                                    if let Some(tx) = &events {
-                                        let _ = tx.send(StreamEvent::Chunk(json!({"kind": "status", "stderr": true, "text": msg}))).await;
-                                    }
+                                    emit_chunk(&events, &mut trace, json!({"kind": "status", "stderr": true, "text": msg})).await;
                                 }
                             }
                             "turn/completed" => {
@@ -584,6 +578,7 @@ pub(crate) async fn run(
                                             stale_session: false,
                                             stdout: final_text.trim().to_owned(),
                                             session_id: active_thread_id,
+                                            trace: trace.to_json(started_at.elapsed().as_millis() as u64),
                                         });
                                     }
                                 }

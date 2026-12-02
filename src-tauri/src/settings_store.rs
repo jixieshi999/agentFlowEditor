@@ -38,7 +38,7 @@ fn defaults() -> Value {
             "claude":{"model":"claude-3-7-sonnet-20250219","effort":null,"permission":"ask"}
         },
         "allowAutoApprovalDefault":false,"autoTriggerOnParentDone":false,"maxConcurrentTasks":5,
-        "taskMaxRetries":0,"taskRetryDelaySeconds":5,"proxyEnabled":false,
+        "taskMaxRetries":0,"taskRetryDelaySeconds":5,"chatTimeoutSeconds":600,"proxyEnabled":false,
         "httpProxy":"","httpsProxy":"","allProxy":"","noProxy":"localhost,127.0.0.1,::1"
     })
 }
@@ -112,7 +112,7 @@ fn normalize(settings: &mut Value) -> Result<()> {
     for (key, lower, upper, integer) in [
         ("pollIntervalSeconds",10.0,600.0,false),("defaultMaxWatchHours",0.01,1e6,false),
         ("defaultStaleAfterMinutes",0.01,1e8,false),("maxConcurrentTasks",1.0,100.0,true),
-        ("taskMaxRetries",0.0,10.0,true),("taskRetryDelaySeconds",0.0,3600.0,true),
+        ("taskMaxRetries",0.0,10.0,true),("taskRetryDelaySeconds",0.0,3600.0,true),("chatTimeoutSeconds",30.0,3600.0,true),
     ] {
         let value = settings[key].as_f64().or_else(|| settings[key].as_str()?.parse().ok());
         let number = value.filter(|n| (lower..=upper).contains(n) && (!integer || n.fract() == 0.0))

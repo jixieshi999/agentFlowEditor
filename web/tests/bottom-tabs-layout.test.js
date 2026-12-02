@@ -939,4 +939,37 @@ describe('Bottom Dual-Tab Workspace Layout & Sync Tests', () => {
     await sendPromise;
     assert.equal(inputEl.value, '');
   });
+
+  test('renderChatMessages restores collapsed Antigravity-style trace & token usage and settings exposes timeout input', () => {
+    const html = fs.readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+    assert.match(html, /id="cfg-chat-timeout"/);
+
+    const { app, nodes } = createAppFixture();
+    const msgContainer = makeNode('chat-messages-container');
+    nodes.set('chat-messages-container', msgContainer);
+    app.renderChatMessages([
+      { role: 'user', content: '测试问题', time: new Date().toISOString() },
+      {
+        role: 'assistant',
+        content: '最终回答内容',
+        time: new Date().toISOString(),
+        trace: {
+          agent: 'antigravity',
+          durationMs: 12000,
+          usage: { inputTokens: 1000, outputTokens: 200, totalTokens: 1200 },
+          steps: [
+            { kind: 'thought', text: '分析上下文', status: 'done' },
+            { kind: 'tool', title: 'run_command', status: 'done', detail: 'ok' }
+          ]
+        }
+      }
+    ]);
+    assert.match(msgContainer.innerHTML, /class="chat-live-trace chat-history-trace"/);
+    assert.doesNotMatch(msgContainer.innerHTML, /<details class="chat-live-trace chat-history-trace" open/);
+    assert.match(msgContainer.innerHTML, /(?:耗时 12s|Worked for 12s)/);
+    assert.match(msgContainer.innerHTML, /2\/2/);
+    assert.match(msgContainer.innerHTML, /run_command/);
+    assert.match(msgContainer.innerHTML, /1,200/);
+    assert.match(msgContainer.innerHTML, /最终回答内容/);
+  });
 });

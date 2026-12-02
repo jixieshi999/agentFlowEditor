@@ -183,3 +183,74 @@ test('initTheme syncs data-theme on both documentElement and body, and syncCanva
   assert.equal(fakeCards[1].style.top, '194px');
   assert.equal(fakeBoard.style.height, '344px');
 });
+
+test('loadChatSession renders immediately before model refresh, resists out-of-order responses, and binds delegated click', async () => {
+  const listeners = {};
+  const historyNode = {
+    ...node(),
+    addEventListener(type, fn) { listeners[type] = fn; }
+  };
+  const nodes = new Map([
+    ['chat-history-container', historyNode],
+    ['chat-current-title', node()],
+    ['chat-meta-info', node()],
+    ['chat-param-agent', node()],
+    ['chat-param-effort', node()],
+    ['chat-param-permission', node()],
+    ['chat-param-model', node()],
+    ['chat-status-indicator', node()],
+    ['btn-chat-new', node()]
+  ]);
+  let resolveSlowA;
+  let resolveModelsB;
+  const { app } = fixture(async (url) => {
+    if (url === '/api/chats/a') {
+      return await new Promise(r => { resolveSlowA = r; });
+    }
+    return {
+      ok: true,
+      json: async () => ({
+        meta: { id: 'b', title: 'Session B', agent: 'codex', model: 'm-b', updatedAt: '2026-12-02T00:00:00Z' },
+        messages: [{ role: 'assistant', content: 'from B' }]
+      })
+    };
+  }, nodes);
+
+  app.chatSessions = [
+    { id: 'a', title: 'A', agent: 'codex', updatedAt: '2026-12-01T00:00:00Z' },
+    { id: 'b', title: 'B', agent: 'codex', updatedAt: '2026-12-02T00:00:00Z' }
+  ];
+  let renderedMessages = null;
+  app.renderChatMessages = (msgs) => { renderedMessages = msgs; };
+  app.updateChatModelOptions = () => new Promise(r => { resolveModelsB = r; });
+
+  app.renderChatHistory();
+  assert.equal(typeof listeners.click, 'function');
+
+  // Click outer .chat-history-item container for 'a', then quickly switch to 'b' before 'a' resolves
+  listeners.click({
+    target: {
+      closest: (sel) => sel === '.btn-chat-select, .chat-history-item'
+        ? { getAttribute: () => 'a', dataset: { id: 'a' } }
+        : null
+    }
+  });
+  const loadB = app.loadChatSession('b');
+  await new Promise(r => setTimeout(r, 15));
+  // Messages from B must already be rendered before slow model discovery resolves
+  assert.equal(app.activeChatId, 'b');
+  assert.equal(renderedMessages?.[0]?.content, 'from B');
+
+  // Resolving stale 'a' must NOT overwrite 'b'
+  resolveSlowA({
+    ok: true,
+    json: async () => ({
+      meta: { id: 'a', title: 'Session A', agent: 'antigravity', updatedAt: '2026-12-01T00:00:00Z' },
+      messages: [{ role: 'assistant', content: 'stale A' }]
+    })
+  });
+  resolveModelsB();
+  await loadB;
+  assert.equal(app.activeChatId, 'b');
+  assert.equal(renderedMessages?.[0]?.content, 'from B');
+});

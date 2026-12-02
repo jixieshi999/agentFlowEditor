@@ -3401,6 +3401,15 @@ body[data-theme="dark"] .chat-trace-entry-output {
   background: rgba(15, 23, 42, 0.55);
 }
 
+.chat-trace-usage {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: var(--bg-card);
+  border-left: 2px solid var(--primary);
+}
+
 .cli-confirm-box {
   max-width: 560px;
 }

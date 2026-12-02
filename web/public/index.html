@@ -502,7 +502,7 @@
             <div class="form-hint" data-i18n="settings.workdirHint">包含任务卡片子目录与任务/回馈文档的项目根目录。</div>
           </div>
 
-          <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px;">
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 12px;">
             <div class="form-group">
               <label class="form-label" for="cfg-poll" data-i18n="settings.pollLabel">轮询间隔 (秒)</label>
               <input type="number" id="cfg-poll" class="form-input" min="10" max="600">
@@ -514,6 +514,10 @@
             <div class="form-group">
               <label class="form-label" for="cfg-stale" data-i18n="settings.staleLabel">停滞判定阈值 (分钟)</label>
               <input type="number" id="cfg-stale" class="form-input" step="1" min="1">
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="cfg-chat-timeout" data-i18n="settings.chatTimeoutLabel">对话空闲超时 (秒)</label>
+              <input type="number" id="cfg-chat-timeout" class="form-input" step="30" min="30" max="3600">
             </div>
           </div>
 

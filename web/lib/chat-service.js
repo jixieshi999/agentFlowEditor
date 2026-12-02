@@ -103,7 +103,7 @@ export class ChatService {
     onChunk = null,
     onConfirm = null,
     useAppServer = false,
-    agyStallTimeoutMs = 22000
+    agyStallTimeoutMs = 25000
   }) {
     if (!content || typeof content !== 'string' || !content.trim()) {
       throw new Error('消息内容不能为空');
@@ -260,7 +260,7 @@ export class ChatService {
         ...buildProxyEnv(settings),
         GEMINI_CLI_TRUST_WORKSPACE: 'true'
       };
-      const timeoutMs = (settings.chatTimeoutSeconds ? Number(settings.chatTimeoutSeconds) : 300) * 1000;
+      const timeoutMs = (settings.chatTimeoutSeconds ? Number(settings.chatTimeoutSeconds) : 600) * 1000;
       const streaming = Boolean(stream || typeof onChunk === 'function');
       const whitelistFor = (targetExecutable, commandBase) => [
         targetExecutable,
@@ -272,6 +272,8 @@ export class ChatService {
       let isRetry = false;
       let replyContent = '';
       let resolvedSessionId = activeSessionId;
+      let assistantTrace = null;
+      const turnStartedAt = Date.now();
 
       while (true) {
         if (abortController.signal.aborted) {
@@ -326,6 +328,7 @@ export class ChatService {
 
           replyContent = (appRes?.stdout || '').trim();
           resolvedSessionId = appRes?.sessionId || activeSessionId;
+          assistantTrace = appRes?.trace || null;
           if (!replyContent) {
             throw new Error('codex 没有返回回复内容，请检查 CLI 登录和网络配置后重试');
           }
@@ -361,9 +364,14 @@ export class ChatService {
         abortController.signal.addEventListener('abort', relayAbort, { once: true });
 
         let stallTimer = null;
+        let stallPrompted = false;
         let restartPermission = null;
         let abortError = null;
         let agyStallPromptPromise = null;
+
+        const agyDelayMs = () => (agyStallTimeoutMs < 5000
+          ? agyStallTimeoutMs
+          : (parser.sawInit ? agyStallTimeoutMs : Math.max(agyStallTimeoutMs, 35000)));
 
         const armAgyStallWatch = () => {
           const isAgyAsk = (lowerAgent === 'antigravity' || lowerAgent === 'agy')
@@ -371,10 +379,11 @@ export class ChatService {
             && typeof onConfirm === 'function'
             && (!activePermission || activePermission === 'ask')
             && agyStallTimeoutMs > 0;
-          if (!isAgyAsk || parser.sawResponseActivity || agyStallPromptPromise) return;
+          if (!isAgyAsk || parser.sawResult || stallPrompted || agyStallPromptPromise) return;
           if (stallTimer) clearTimeout(stallTimer);
           stallTimer = setTimeout(() => {
-            if (parser.sawResponseActivity || attemptController.signal.aborted || abortController.signal.aborted) return;
+            if (parser.sawResult || attemptController.signal.aborted || abortController.signal.aborted) return;
+            stallPrompted = true;
             agyStallPromptPromise = requestUserConfirm({
               kind: 'escalation',
               agent: 'antigravity',
@@ -389,7 +398,7 @@ export class ChatService {
             }).then((resp) => {
               agyStallPromptPromise = null;
               const choice = resp?.decision || resp?.choice || 'wait';
-              if (parser.sawResponseActivity || abortController.signal.aborted) return;
+              if (parser.sawResult || abortController.signal.aborted) return;
               if (choice === 'accept-edits' || choice === 'auto') {
                 restartPermission = choice;
                 if (typeof onChunk === 'function') {
@@ -400,8 +409,8 @@ export class ChatService {
                 abortError = new Error('用户取消了等待授权的对话');
                 attemptController.abort();
               } else {
-                // 继续等待 60 秒后不再或重新计时
-                stallTimer = setTimeout(() => armAgyStallWatch(), 60000);
+                stallPrompted = false;
+                stallTimer = setTimeout(() => armAgyStallWatch(), agyStallTimeoutMs < 5000 ? agyStallTimeoutMs : 60000);
               }
             }).catch((err) => {
               agyStallPromptPromise = null;
@@ -410,8 +419,10 @@ export class ChatService {
                 attemptController.abort();
               }
             });
-          }, agyStallTimeoutMs);
+          }, agyDelayMs());
         };
+
+        armAgyStallWatch();
 
         let execResult;
         try {
@@ -419,6 +430,7 @@ export class ChatService {
             cwd: workDirectory,
             env: proxyEnv,
             timeout: timeoutMs,
+            idleTimeout: true,
             whitelist,
             signal: attemptController.signal,
             allowMultiline: true,
@@ -426,12 +438,13 @@ export class ChatService {
             onChunk: streaming
               ? ({ stderr, text }) => {
                   const events = parser.feedLine(text, Boolean(stderr));
-                  if (parser.sawInit && !parser.sawResponseActivity) {
+                  if (parser.sawResult) {
+                    if (stallTimer) {
+                      clearTimeout(stallTimer);
+                      stallTimer = null;
+                    }
+                  } else if (!stallPrompted) {
                     armAgyStallWatch();
-                  }
-                  if (parser.sawResponseActivity && stallTimer) {
-                    clearTimeout(stallTimer);
-                    stallTimer = null;
                   }
                   if (typeof onChunk === 'function') {
                     for (const ev of events) onChunk(ev);
@@ -487,12 +500,13 @@ export class ChatService {
           throw new Error(detail ? `${agentId} 执行失败（退出码 ${execResult.exitCode}）: ${detail}` : `${agentId} 执行失败（退出码 ${execResult.exitCode ?? '未知'}），请检查 CLI 登录、模型和网络配置`);
         }
 
-        const decoded = parser.finalize(execResult.stdout || '', execResult.stderr || '');
+        const decoded = parser.finalize(execResult.stdout || '', execResult.stderr || '', Date.now() - turnStartedAt);
         if (decoded.errorMessage && !decoded.text) {
           throw new Error(`${agentId} 返回错误: ${decoded.errorMessage}`);
         }
         replyContent = decoded.text;
         resolvedSessionId = decoded.sessionId || activeSessionId;
+        assistantTrace = decoded.trace || null;
 
         if (!replyContent) {
           const rawErr = (execResult.stderr || '').trim();
@@ -512,7 +526,8 @@ export class ChatService {
       assistantMsg = this.chatStore.appendMessage(workDirectory, chatId, {
         role: 'assistant',
         content: replyContent,
-        contextMode
+        contextMode,
+        trace: assistantTrace
       });
 
       // 7. 若勾选“同时生成任务卡片”

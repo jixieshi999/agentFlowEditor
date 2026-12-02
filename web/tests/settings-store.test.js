@@ -250,4 +250,22 @@ describe('SettingsStore Tests', () => {
     // Clean up
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
+
+  test('chatTimeoutSeconds defaults to 600 and clamps to [30, 3600]', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'atb-timeout-'));
+    try {
+      const store = new SettingsStore(path.join(dir, 'settings.json'));
+      const initial = store.load();
+      assert.equal(initial.chatTimeoutSeconds, 600);
+
+      assert.equal(store.save({ chatTimeoutSeconds: 5 }).chatTimeoutSeconds, 30);
+      assert.equal(store.save({ chatTimeoutSeconds: 99999 }).chatTimeoutSeconds, 3600);
+      assert.equal(store.save({ chatTimeoutSeconds: 900 }).chatTimeoutSeconds, 900);
+
+      const reloaded = new SettingsStore(path.join(dir, 'settings.json')).load();
+      assert.equal(reloaded.chatTimeoutSeconds, 900);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

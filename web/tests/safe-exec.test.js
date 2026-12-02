@@ -149,4 +149,21 @@ describe('SafeExec Tests', () => {
       assert.equal(resolved.isCmdFallback, false);
     }
   });
+
+  test('Idle timeout resets on streaming output chunks and completes without premature timeout', async () => {
+    const chunks = [];
+    const res = await safeExec(
+      'node',
+      ['-e', 'console.log("tick-0"); let i=0; const t=setInterval(()=>{ console.log("tick-"+(++i)); if(i===5){ clearInterval(t); } }, 120);'],
+      {
+        whitelist: ['node'],
+        timeout: 350,
+        idleTimeout: true,
+        onChunk: ({ text }) => chunks.push(text)
+      }
+    );
+    assert.equal(res.timedOut, false);
+    assert.equal(res.exitCode, 0);
+    assert.ok(chunks.length >= 6);
+  });
 });

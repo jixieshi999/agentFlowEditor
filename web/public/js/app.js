@@ -39,6 +39,7 @@ class AgentTaskBoardApp {
     this.chains = [];
     this.activeChainId = null;
     this.chainPanelOpen = false;
+    this._chatLoadSeq = (this._chatLoadSeq || 0) + 1;
     this.activeChatId = null;
     this.activeChatMeta = null;
     this.chatSessions = [];
@@ -3829,6 +3830,7 @@ class AgentTaskBoardApp {
       showToast(isEn ? 'Please wait for current reply to finish or stop chat first' : '请等待当前回复结束，或先停止当前对话');
       return;
     }
+    this._chatLoadSeq = (this._chatLoadSeq || 0) + 1;
     this.activeChatId = null;
     this.activeChatMeta = null;
 
@@ -3862,13 +3864,23 @@ class AgentTaskBoardApp {
       showToast(isEn ? 'Please wait for current reply to finish or stop chat first' : '请等待当前回复结束，或先停止当前对话');
       return;
     }
+    const loadSeq = (this._chatLoadSeq = (this._chatLoadSeq || 0) + 1);
+    const statusInd = document.getElementById('chat-status-indicator');
+    if (statusInd) statusInd.textContent = isEn ? 'Loading session...' : '正在切换对话...';
+    const historyContainer = document.getElementById('chat-history-container');
+    historyContainer?.querySelectorAll?.('.chat-history-item')?.forEach?.(el => {
+      const id = el.getAttribute?.('data-id') || el.dataset?.id;
+      el.classList?.toggle?.('active', id === chatId);
+    });
     try {
       const res = await fetch(`/api/chats/${encodeURIComponent(chatId)}`);
+      if (loadSeq !== this._chatLoadSeq) return;
       if (!res.ok) {
         showToast(isEn ? 'Failed to read chat history' : '读取对话历史失败');
         return;
       }
       const data = await res.json();
+      if (loadSeq !== this._chatLoadSeq) return;
       this.activeChatId = data.meta.id;
       this.activeChatMeta = data.meta;
 
@@ -3887,15 +3899,107 @@ class AgentTaskBoardApp {
       if (effortSelect) effortSelect.value = data.meta.effort || '';
       if (permSelect) permSelect.value = data.meta.permission || '';
 
-      await this.updateChatModelOptions();
-      const modelSelect = document.getElementById('chat-param-model');
-      if (modelSelect && data.meta.model) modelSelect.value = data.meta.model;
       this.syncChatEffortSelect();
       this.renderChatHistory();
       this.renderChatMessages(data.messages || []);
+
+      await this.updateChatModelOptions();
+      if (loadSeq !== this._chatLoadSeq) return;
+      const modelSelect = document.getElementById('chat-param-model');
+      if (modelSelect && data.meta.model) modelSelect.value = data.meta.model;
+      this.syncChatEffortSelect();
     } catch {
-      showToast(isEn ? 'Failed to load session' : '加载会话失败');
+      if (loadSeq === this._chatLoadSeq) {
+        showToast(isEn ? 'Failed to load session' : '加载会话失败');
+      }
+    } finally {
+      if (loadSeq === this._chatLoadSeq && statusInd && !this._chatSending) {
+        statusInd.textContent = isEn ? 'Ready' : '就绪';
+      }
     }
+  }
+
+  formatTraceDuration(durationMs, isEn) {
+    if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0) return '';
+    if (durationMs < 1000) return '<1s';
+    const totalSec = Math.round(durationMs / 1000);
+    if (totalSec < 60) return `${totalSec}s`;
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  }
+
+  formatTraceUsageText(usage, isEn) {
+    if (!usage || typeof usage !== 'object') return '';
+    const parts = [];
+    if (typeof usage.totalTokens === 'number') parts.push(`${isEn ? 'Total' : '总计'} ${usage.totalTokens.toLocaleString()}`);
+    if (typeof usage.inputTokens === 'number') parts.push(`${isEn ? 'In' : '输入'} ${usage.inputTokens.toLocaleString()}`);
+    if (typeof usage.outputTokens === 'number') parts.push(`${isEn ? 'Out' : '输出'} ${usage.outputTokens.toLocaleString()}`);
+    if (typeof usage.cachedTokens === 'number' && usage.cachedTokens > 0) parts.push(`${isEn ? 'Cached' : '缓存'} ${usage.cachedTokens.toLocaleString()}`);
+    if (typeof usage.thinkingTokens === 'number' && usage.thinkingTokens > 0) parts.push(`${isEn ? 'Think' : '思考'} ${usage.thinkingTokens.toLocaleString()}`);
+    return parts.join(' · ');
+  }
+
+  formatTraceSummary(trace, isEn, fallbackStepCount = null, fallbackDurationMs = null) {
+    const steps = Array.isArray(trace?.steps) ? trace.steps : [];
+    const total = fallbackStepCount !== null ? fallbackStepCount : steps.length;
+    const done = fallbackStepCount !== null ? fallbackStepCount : steps.filter(s => s?.status !== 'active').length;
+    const durMs = typeof trace?.durationMs === 'number' ? trace.durationMs : fallbackDurationMs;
+    const dur = this.formatTraceDuration(durMs, isEn);
+    const stepText = total > 0 ? (isEn ? `${done}/${total} steps` : `${done}/${total} 步`) : '';
+    if (dur && stepText) return isEn ? `Worked for ${dur} · ${stepText}` : `耗时 ${dur} · ${stepText}`;
+    if (dur) return isEn ? `Worked for ${dur}` : `耗时 ${dur}`;
+    if (stepText) return isEn ? `Execution · ${stepText}` : `执行过程 · ${stepText}`;
+    return isEn ? 'Execution Stats' : '执行统计';
+  }
+
+  renderTraceStepHtml(step, isEn) {
+    if (!step || typeof step !== 'object') return '';
+    if (step.kind === 'thought') {
+      return `<div class="chat-trace-entry kind-thought"><div class="chat-trace-entry-head">💭 ${isEn ? 'Thinking' : '思考过程'}</div><div>${escapeHtml(step.text || '')}</div></div>`;
+    }
+    if (step.kind === 'tool') {
+      const st = step.status || 'done';
+      const icon = st === 'error' ? '❌' : (st === 'done' ? '✅' : '🔧');
+      const detailHtml = step.detail ? `<pre class="chat-trace-entry-output">${escapeHtml(step.detail)}</pre>` : '';
+      return `<div class="chat-trace-entry kind-tool status-${escapeHtml(st)}"><div class="chat-trace-entry-head">${icon} ${escapeHtml(step.title || (isEn ? 'Tool Call' : '工具执行'))}</div>${detailHtml}</div>`;
+    }
+    if (step.kind === 'status') {
+      return `<div class="chat-trace-entry${step.stderr ? ' is-stderr' : ''}"><span>• ${escapeHtml(step.text || '')}</span></div>`;
+    }
+    if (step.text) {
+      return `<div class="chat-trace-entry${step.stderr ? ' is-stderr' : ''}"><span>${escapeHtml(step.text)}</span></div>`;
+    }
+    return '';
+  }
+
+  renderTraceBlockHtml(trace, isEn) {
+    if (!trace || typeof trace !== 'object') return '';
+    const steps = Array.isArray(trace.steps) ? trace.steps : [];
+    const usageText = this.formatTraceUsageText(trace.usage, isEn);
+    if (steps.length === 0 && !usageText) return '';
+    const hasError = steps.some(s => s?.status === 'error' || s?.stderr);
+    const summary = this.formatTraceSummary(trace, isEn);
+    const badge = typeof trace.usage?.totalTokens === 'number'
+      ? `${trace.usage.totalTokens.toLocaleString()} tok`
+      : '';
+    const stepsHtml = steps.map(s => this.renderTraceStepHtml(s, isEn)).join('');
+    const usageRowHtml = usageText
+      ? `<div class="chat-trace-usage">📊 ${escapeHtml(usageText)}</div>`
+      : '';
+    return `
+      <details class="chat-live-trace chat-history-trace">
+        <summary class="chat-trace-summary">
+          <span class="chat-trace-dot ${hasError ? 'error' : 'done'}"></span>
+          <span class="chat-trace-heading">${escapeHtml(summary)}</span>
+          <span class="chat-trace-count">${escapeHtml(badge)}</span>
+        </summary>
+        <div class="chat-trace-list">
+          ${stepsHtml}
+          ${usageRowHtml}
+        </div>
+      </details>
+    `;
   }
 
   renderChatMessages(messages = []) {
@@ -3918,7 +4022,8 @@ class AgentTaskBoardApp {
       if (isUser) {
         contentHtml = escapeHtml(msg.content);
       } else {
-        contentHtml = renderMarkdown(msg.content);
+        const traceHtml = msg.trace ? this.renderTraceBlockHtml(msg.trace, isEn) : '';
+        contentHtml = `${traceHtml}${renderMarkdown(msg.content)}`;
       }
 
       html += `
@@ -4144,10 +4249,12 @@ class AgentTaskBoardApp {
     let timedOut = false;
     let pausedConfirm = false;
     let timer = null;
+    const chatStartedAt = Date.now();
+    const chatIdleMs = Math.max(Number(this.settings?.chatTimeoutSeconds) || 600, 30) * 1000 + 60000;
     const armTimer = () => {
       if (timer) clearTimeout(timer);
       if (pausedConfirm) return;
-      timer = setTimeout(() => { timedOut = true; controller.abort(); }, 315000);
+      timer = setTimeout(() => { timedOut = true; controller.abort(); }, chatIdleMs);
     };
     armTimer();
 
@@ -4228,7 +4335,8 @@ class AgentTaskBoardApp {
 
         const assistBubble = document.createElement('div');
         assistBubble.className = 'chat-message-item assistant';
-        let assistHtml = renderMarkdown(data.assistantMessage?.content || '');
+        const traceHtml = data.assistantMessage?.trace ? this.renderTraceBlockHtml(data.assistantMessage.trace, isEn) : '';
+        let assistHtml = `${traceHtml}${renderMarkdown(data.assistantMessage?.content || '')}`;
         if (data.card) {
           assistHtml += `
             <div style="margin-top: 10px; padding: 8px 10px; background: var(--bg-card); border-left: 3px solid var(--primary); border-radius: 4px; font-size: 12px;">
@@ -4439,6 +4547,7 @@ class AgentTaskBoardApp {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
+        armTimer();
         sseBuffer += decoder.decode(value, { stream: true });
         const frames = sseBuffer.split(/\r?\n\r?\n/);
         sseBuffer = frames.pop() ?? '';
@@ -4455,6 +4564,7 @@ class AgentTaskBoardApp {
       }
 
       const finalText = finalResult?.assistantMessage?.content || Array.from(answerBuckets.values()).join('');
+      const finalTrace = finalResult?.assistantMessage?.trace || null;
       if (liveAnswerEl && finalText) {
         liveAnswerEl.innerHTML = renderMarkdown(finalText);
       }
@@ -4467,9 +4577,27 @@ class AgentTaskBoardApp {
         showToast(isEn ? `Generated task card ${finalResult.card.cardId}` : `已生成任务卡片 ${finalResult.card.cardId}`);
       }
       if (traceDot) traceDot.classList.add('done');
-      if (traceHeading) traceHeading.textContent = isEn ? 'CLI Execution Trace' : 'CLI 执行过程';
+      if (traceHeading) {
+        traceHeading.textContent = this.formatTraceSummary(
+          finalTrace,
+          isEn,
+          finalTrace ? null : traceCount,
+          Date.now() - chatStartedAt
+        );
+      }
+      if (traceCountEl && finalTrace?.usage && typeof finalTrace.usage.totalTokens === 'number') {
+        traceCountEl.textContent = `${finalTrace.usage.totalTokens.toLocaleString()} tok`;
+      }
+      const usageText = finalTrace?.usage ? this.formatTraceUsageText(finalTrace.usage, isEn) : '';
+      if (usageText && traceListEl) {
+        const usageRow = document.createElement('div');
+        usageRow.className = 'chat-trace-usage';
+        usageRow.textContent = `📊 ${usageText}`;
+        traceListEl.appendChild(usageRow);
+      }
       if (traceDetails) {
-        if (traceCount === 0) traceDetails.style.display = 'none';
+        const totalSteps = finalTrace?.steps?.length ?? traceCount;
+        if (totalSteps === 0 && !usageText) traceDetails.style.display = 'none';
         else traceDetails.open = false;
       }
       if (metaEl) {
@@ -4556,6 +4684,56 @@ class AgentTaskBoardApp {
     }
   }
 
+  async renameChatSession(id) {
+    if (!id) return;
+    const isEn = _getLanguage() === 'en';
+    const currentTitle = this.chatSessions.find(chat => chat.id === id)?.title || '';
+    const newName = prompt(_t('chat.renamePrompt'), currentTitle);
+    if (!newName || !newName.trim() || newName.trim() === currentTitle) return;
+
+    try {
+      const updRes = await fetch(`/api/chats/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: newName.trim() })
+      });
+      if (updRes.status === 401 || updRes.status === 403) {
+        this.showAuthModal(() => this.loadChatHistory());
+        return;
+      }
+      if (updRes.ok) {
+        showToast(isEn ? 'Chat session renamed' : '会话已改名');
+        if (this.activeChatId === id) {
+          if (this.activeChatMeta) this.activeChatMeta.title = newName.trim();
+          const titleEl = document.getElementById('chat-current-title');
+          if (titleEl) titleEl.textContent = newName.trim();
+        }
+        this.loadChatHistory();
+      }
+    } catch {}
+  }
+
+  async deleteChatSession(id) {
+    if (!id) return;
+    if (!confirm(_t('chat.deleteConfirm'))) return;
+    try {
+      const delRes = await fetch(`/api/chats/${encodeURIComponent(id)}`, {
+        method: 'DELETE'
+      });
+      if (delRes.status === 401 || delRes.status === 403) {
+        this.showAuthModal(() => this.loadChatHistory());
+        return;
+      }
+      if (delRes.ok) {
+        showToast(_t('chat.deletedToast'));
+        if (this.activeChatId === id) {
+          this.resetNewChat();
+        }
+        this.loadChatHistory();
+      }
+    } catch {}
+  }
+
   renderChatHistory() {
     const isEn = _getLanguage() === 'en';
     const container = document.getElementById('chat-history-container');
@@ -4578,64 +4756,42 @@ class AgentTaskBoardApp {
           </div>
         `).join('');
 
-      container.querySelectorAll('.btn-chat-select').forEach(btn => {
-        btn.onclick = () => {
-          const id = btn.dataset.id;
-          this.loadChatSession(id);
-        };
-      });
+    if (typeof container.addEventListener === 'function') {
+      if (!container._delegatedBound) {
+        container._delegatedBound = true;
+        container.addEventListener('click', (e) => {
+          const target = e.target;
+          if (!target || typeof target.closest !== 'function') return;
+          const renameBtn = target.closest('.btn-chat-rename');
+          if (renameBtn) {
+            e.stopPropagation();
+            this.renameChatSession(renameBtn.getAttribute?.('data-id') || renameBtn.dataset?.id);
+            return;
+          }
+          const deleteBtn = target.closest('.btn-chat-delete');
+          if (deleteBtn) {
+            e.stopPropagation();
+            this.deleteChatSession(deleteBtn.getAttribute?.('data-id') || deleteBtn.dataset?.id);
+            return;
+          }
+          if (target.closest('.chat-history-actions')) return;
+          const itemEl = target.closest('.btn-chat-select, .chat-history-item');
+          const id = itemEl?.getAttribute?.('data-id') || itemEl?.dataset?.id;
+          if (id) this.loadChatSession(id);
+        });
+      }
+      return;
+    }
 
-      container.querySelectorAll('.btn-chat-rename').forEach(btn => {
-        btn.onclick = async () => {
-          const id = btn.dataset.id;
-          const currentTitle = this.chatSessions.find(chat => chat.id === id)?.title || '';
-          const newName = prompt(_t('chat.renamePrompt'), currentTitle);
-          if (!newName || !newName.trim() || newName.trim() === currentTitle) return;
-
-          try {
-            const updRes = await fetch(`/api/chats/${encodeURIComponent(id)}`, {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ title: newName.trim() })
-            });
-            if (updRes.status === 401 || updRes.status === 403) {
-              this.showAuthModal(() => this.loadChatHistory());
-              return;
-            }
-            if (updRes.ok) {
-              showToast(isEn ? 'Chat session renamed' : '会话已改名');
-              if (this.activeChatId === id) {
-                this.activeChatMeta.title = newName.trim();
-                document.getElementById('chat-current-title').textContent = newName.trim();
-              }
-              this.loadChatHistory();
-            }
-          } catch {}
-        };
-      });
-
-      container.querySelectorAll('.btn-chat-delete').forEach(btn => {
-        btn.onclick = async () => {
-          const id = btn.dataset.id;
-          if (!confirm(_t('chat.deleteConfirm'))) return;
-          try {
-            const delRes = await fetch(`/api/chats/${encodeURIComponent(id)}`, {
-              method: 'DELETE'
-            });
-            if (delRes.status === 401 || delRes.status === 403) {
-              this.showAuthModal(() => this.loadChatHistory());
-              return;
-            }
-            if (delRes.ok) {
-              showToast(_t('chat.deletedToast'));
-              if (this.activeChatId === id) {
-                this.resetNewChat();
-              }
-              this.loadChatHistory();
-            }
-          } catch {}
-        };
-      });
+    container.querySelectorAll('.btn-chat-select').forEach(btn => {
+      btn.onclick = () => this.loadChatSession(btn.dataset.id);
+    });
+    container.querySelectorAll('.btn-chat-rename').forEach(btn => {
+      btn.onclick = () => this.renameChatSession(btn.dataset.id);
+    });
+    container.querySelectorAll('.btn-chat-delete').forEach(btn => {
+      btn.onclick = () => this.deleteChatSession(btn.dataset.id);
+    });
   }
 
   getTaskStatusLabel(task) {
@@ -5548,6 +5704,7 @@ class AgentTaskBoardApp {
     setVal('cfg-poll', s.pollIntervalSeconds);
     setVal('cfg-maxwatch', s.defaultMaxWatchHours);
     setVal('cfg-stale', s.defaultStaleAfterMinutes);
+    setVal('cfg-chat-timeout', s.chatTimeoutSeconds ?? 600);
     setChecked('cfg-notify-completed', s.notifyCompleted);
     setChecked('cfg-notify-blocked', s.notifyBlocked);
     setChecked('cfg-notify-stale', s.notifyStale);
@@ -5965,6 +6122,7 @@ class AgentTaskBoardApp {
       pollIntervalSeconds: parseInt(getVal('cfg-poll'), 10),
       defaultMaxWatchHours: parseFloat(getVal('cfg-maxwatch')),
       defaultStaleAfterMinutes: parseFloat(getVal('cfg-stale')),
+      chatTimeoutSeconds: parseInt(getVal('cfg-chat-timeout'), 10) || 600,
       notifyCompleted: getChecked('cfg-notify-completed'),
       notifyBlocked: getChecked('cfg-notify-blocked'),
       notifyStale: getChecked('cfg-notify-stale'),

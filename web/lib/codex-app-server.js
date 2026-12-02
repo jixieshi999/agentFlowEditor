@@ -6,6 +6,7 @@ import {
   killProcessTree,
   resolveWindowsCommand
 } from './safe-exec.js';
+import { TraceCollector } from './chat-stream-parser.js';
 
 function mapPermissionToAppServer(permission) {
   switch (permission) {
@@ -155,12 +156,15 @@ export async function runCodexAppServer({
     let settled = false;
     let pausedForConfirm = false;
     let staleSession = false;
+    const startedAt = Date.now();
+    const trace = new TraceCollector('codex');
     let lastError = null;
     let deltas = '';
     const completedMessages = [];
     const stderrLines = [];
 
     const emit = (chunk) => {
+      trace.recordChunk(chunk);
       if (typeof onChunk === 'function') {
         try { onChunk(chunk); } catch {}
       }
@@ -380,6 +384,10 @@ export async function runCodexAppServer({
         }
         return;
       }
+      if (method === 'thread/tokenUsage/updated' && params.tokenUsage?.total) {
+        trace.setUsage(params.tokenUsage.total);
+        return;
+      }
       if (method === 'error' && params.error?.message) {
         lastError = params.error.message;
         emit({ kind: 'status', stderr: true, text: lastError });
@@ -401,12 +409,14 @@ export async function runCodexAppServer({
           : [];
         const finalText = (fromTurnItems.length > 0 ? fromTurnItems.join('\n\n')
           : (completedMessages.length > 0 ? completedMessages.join('\n\n') : deltas)).trim();
+        const durationMs = typeof turn.durationMs === 'number' ? turn.durationMs : (Date.now() - startedAt);
         finishWithSuccess({
           staleSession: false,
           exitCode: 0,
           stdout: finalText,
           stderr: stderrLines.join('\n'),
-          sessionId: activeThreadId
+          sessionId: activeThreadId,
+          trace: trace.toJson(durationMs)
         });
       }
     };

@@ -1,5 +1,5 @@
 use std::{collections::BTreeMap, env, ffi::OsString, io::{BufRead, BufReader, Read}, path::{Path, PathBuf},
-    process::{Command, Stdio}, thread, time::{Duration, Instant}};
+    process::{Command, Stdio}, sync::{Arc, atomic::{AtomicU64, Ordering}}, thread, time::{Duration, Instant}};
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 use crate::{process_tree, state_files::{Error, Result}};
@@ -122,7 +122,7 @@ fn executable(path: PathBuf, args: Vec<String>) -> Result<(PathBuf,Vec<OsString>
     Ok((path,args.into_iter().map(OsString::from).collect()))
 }
 
-fn pipe(reader: impl Read, stderr: bool, stream: Option<Sender<Chunk>>) -> (Vec<u8>,bool) {
+fn pipe(reader: impl Read, stderr: bool, stream: Option<Sender<Chunk>>, start: Instant, last_activity_ms: Arc<AtomicU64>) -> (Vec<u8>,bool) {
     let mut reader=BufReader::new(reader);
     let mut data=Vec::new();
     let mut line=Vec::new();
@@ -133,6 +133,7 @@ fn pipe(reader: impl Read, stderr: bool, stream: Option<Sender<Chunk>>) -> (Vec<
             Err(_)=>break,
         };
         if length==0 { break; }
+        last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
         let remaining=OUTPUT_LIMIT.saturating_sub(data.len());
         let kept=remaining.min(line.len());
         data.extend_from_slice(&line[..kept]);
@@ -200,19 +201,31 @@ fn run(request: Request) -> Result<Output> {
     };
     let stdout=child.stdout.take().expect("stdout was piped");
     let stderr=child.stderr.take().expect("stderr was piped");
-    let out_stream=request.stream.clone();
-    let out=thread::spawn(move||pipe(stdout,false,out_stream));
-    let err=thread::spawn(move||pipe(stderr,true,request.stream));
+    let has_stream=request.stream.is_some();
     let start=Instant::now();
+    let last_activity_ms=Arc::new(AtomicU64::new(0));
+    let out_stream=request.stream.clone();
+    let out_activity=Arc::clone(&last_activity_ms);
+    let err_activity=Arc::clone(&last_activity_ms);
+    let out=thread::spawn(move||pipe(stdout,false,out_stream,start,out_activity));
+    let err=thread::spawn(move||pipe(stderr,true,request.stream,start,err_activity));
     let mut timed_out=false;
     let mut cancelled=false;
+    let idle_ms=request.timeout.as_millis() as u64;
+    let cap_ms=idle_ms.saturating_mul(3).clamp(idle_ms,3_600_000);
     let code=loop {
         match child.try_wait() {
             Ok(Some(status))=>break status.code(),
             Err(_)=>break None,
             Ok(None)=>{}
         }
-        timed_out=start.elapsed()>=request.timeout;
+        timed_out = if has_stream {
+            let now_ms = start.elapsed().as_millis() as u64;
+            let last_ms = last_activity_ms.load(Ordering::Relaxed);
+            now_ms.saturating_sub(last_ms) >= idle_ms || now_ms >= cap_ms
+        } else {
+            start.elapsed() >= request.timeout
+        };
         cancelled=request.cancel.is_cancelled();
         if timed_out || cancelled { break None; }
         thread::sleep(Duration::from_millis(30));

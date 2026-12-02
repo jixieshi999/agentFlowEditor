@@ -25,6 +25,131 @@ function summarizeToolTitle(stepType, toolName) {
   }
 }
 
+function clampChars(value, max) {
+  const str = String(value ?? '');
+  if (str.length <= max) return str;
+  const chars = Array.from(str);
+  return chars.length <= max ? str : chars.slice(0, max).join('');
+}
+
+function tailChars(value, max) {
+  const str = String(value ?? '');
+  if (str.length <= max) return str;
+  const chars = Array.from(str);
+  return chars.length <= max ? str : chars.slice(chars.length - max).join('');
+}
+
+function optNum(raw, keys) {
+  if (!raw || typeof raw !== 'object') return null;
+  for (const key of keys) {
+    const val = raw[key];
+    if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+      return Math.trunc(val);
+    }
+  }
+  return null;
+}
+
+/**
+ * 收集结构化执行过程步骤、耗时与 token 用量，供前端展示与 JSONL 持久化。
+ */
+export class TraceCollector {
+  constructor(agentId = 'antigravity') {
+    this.agent = String(agentId || 'antigravity').toLowerCase();
+    this.steps = [];
+    this.indexByKey = new Map();
+    this.usage = null;
+  }
+
+  setUsage(raw) {
+    if (!raw || typeof raw !== 'object') return;
+    const input = optNum(raw, ['inputTokens', 'input_tokens']);
+    const output = optNum(raw, ['outputTokens', 'output_tokens']);
+    const cached = optNum(raw, ['cachedTokens', 'cachedInputTokens', 'cache_read_tokens']);
+    const thinking = optNum(raw, ['thinkingTokens', 'reasoningOutputTokens', 'thinking_tokens']);
+    let total = optNum(raw, ['totalTokens', 'total_tokens']);
+    if (total === null && input !== null && output !== null) total = input + output;
+    if (input === null && output === null && total === null) return;
+    const next = {};
+    if (input !== null) next.inputTokens = input;
+    if (output !== null) next.outputTokens = output;
+    if (cached !== null) next.cachedTokens = cached;
+    if (thinking !== null) next.thinkingTokens = thinking;
+    if (total !== null) next.totalTokens = total;
+    this.usage = next;
+  }
+
+  recordChunk(ev) {
+    if (!ev || typeof ev !== 'object') return;
+    const kind = typeof ev.kind === 'string' && ev.kind ? ev.kind : 'raw';
+    if (kind === 'delta') return;
+
+    if (kind === 'tool_output') {
+      if (typeof ev.itemId === 'string' && ev.itemId && typeof ev.text === 'string' && ev.text) {
+        const idx = this.indexByKey.get(`tool:${ev.itemId}`);
+        if (idx !== undefined && this.steps[idx]) {
+          const prev = typeof this.steps[idx].detail === 'string' ? this.steps[idx].detail : '';
+          this.steps[idx].detail = tailChars(`${prev}${ev.text}`, 2000);
+        }
+      }
+      return;
+    }
+
+    if (kind === 'thought' || kind === 'tool') {
+      const itemId = typeof ev.itemId === 'string' && ev.itemId ? ev.itemId : null;
+      const key = itemId ? `${kind}:${itemId}` : null;
+      if (key && this.indexByKey.has(key)) {
+        const step = this.steps[this.indexByKey.get(key)];
+        if (step) {
+          if (typeof ev.title === 'string' && ev.title) step.title = clampChars(ev.title, 200);
+          if (typeof ev.status === 'string' && ev.status) step.status = ev.status;
+          if (kind === 'thought' && typeof ev.text === 'string' && ev.text) {
+            const nextText = ev.replace ? ev.text : `${typeof step.text === 'string' ? step.text : ''}${ev.text}`;
+            step.text = clampChars(nextText, 2000);
+          }
+          if (typeof ev.detail === 'string' && ev.detail) step.detail = clampChars(ev.detail, 2000);
+          return;
+        }
+      }
+      if (this.steps.length >= 40) return;
+      const step = { kind };
+      if (itemId) step.id = itemId;
+      if (typeof ev.title === 'string' && ev.title) step.title = clampChars(ev.title, 200);
+      if (typeof ev.status === 'string' && ev.status) step.status = ev.status;
+      if (typeof ev.text === 'string' && ev.text) step.text = clampChars(ev.text, 2000);
+      if (typeof ev.detail === 'string' && ev.detail) step.detail = clampChars(ev.detail, 2000);
+      const idx = this.steps.length;
+      this.steps.push(step);
+      if (key) this.indexByKey.set(key, idx);
+      return;
+    }
+
+    if (kind === 'status' || kind === 'raw') {
+      if (typeof ev.text !== 'string') return;
+      const trimmed = ev.text.trim();
+      if (!trimmed || this.steps.length >= 40) return;
+      const stderr = Boolean(ev.stderr);
+      if (kind === 'raw' && !stderr && trimmed.startsWith('{')) return;
+      const step = { kind, text: clampChars(trimmed, 500) };
+      if (stderr) step.stderr = true;
+      this.steps.push(step);
+    }
+  }
+
+  toJson(durationMs = null) {
+    if (this.steps.length === 0 && !this.usage) return null;
+    const out = {
+      agent: this.agent,
+      steps: this.steps
+    };
+    if (typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs >= 0) {
+      out.durationMs = Math.round(durationMs);
+    }
+    if (this.usage) out.usage = this.usage;
+    return out;
+  }
+}
+
 /**
  * 状态化 CLI 流式输出解码器：
  * - 实时解析 antigravity (`stream-json`), codex (`--json`), gemini (`stream-json`) NDJSON 事件
@@ -44,6 +169,8 @@ export class ChatStreamParser {
     this.sawInit = false;
     this.permissionMode = null;
     this.sawResponseActivity = false;
+    this.sawResult = false;
+    this.trace = new TraceCollector(this.agent);
   }
 
   /**
@@ -57,7 +184,9 @@ export class ChatStreamParser {
       this.stderrLines.push(line);
       const sess = line.match(SESSION_ID_PATTERN);
       if (sess) this.sessionId = sess[1];
-      return [{ kind: 'raw', stderr: true, text: line }];
+      const ev = { kind: 'raw', stderr: true, text: line };
+      this.trace.recordChunk(ev);
+      return [ev];
     }
 
     let obj = null;
@@ -73,10 +202,16 @@ export class ChatStreamParser {
       this.plainStdoutLines.push(line);
       const sess = line.match(SESSION_ID_PATTERN);
       if (sess) this.sessionId = sess[1];
-      return [{ kind: 'raw', stderr: false, text: line }];
+      const ev = { kind: 'raw', stderr: false, text: line };
+      this.trace.recordChunk(ev);
+      return [ev];
     }
 
-    return this._consumeEvent(obj);
+    const events = this._consumeEvent(obj);
+    for (const ev of events) {
+      this.trace.recordChunk(ev);
+    }
+    return events;
   }
 
   _consumeEvent(obj) {
@@ -108,6 +243,7 @@ export class ChatStreamParser {
 
       if (obj.event === 'step_update') {
         const su = (obj.step_update && typeof obj.step_update === 'object') ? obj.step_update : obj;
+        if (su.usage) this.trace.setUsage(su.usage);
         const stepType = String(su.step_type || '').toLowerCase();
         const itemId = su.step_index !== undefined ? `agy-step-${su.step_index}` : undefined;
         const state = su.state === 'DONE' ? 'done' : (su.state === 'ERROR' ? 'error' : 'active');
@@ -148,7 +284,9 @@ export class ChatStreamParser {
 
       if (obj.event === 'result') {
         this.sawResponseActivity = true;
+        this.sawResult = true;
         const res = (obj.result && typeof obj.result === 'object') ? obj.result : null;
+        if (res?.usage || obj.usage) this.trace.setUsage(res?.usage || obj.usage);
         const status = res?.status || obj.status;
         const reply = typeof obj.result === 'string'
           ? obj.result
@@ -275,6 +413,20 @@ export class ChatStreamParser {
       return out;
     }
 
+    if (obj.type === 'result' || obj.type === 'turn.completed') {
+      this.sawResponseActivity = true;
+      this.sawResult = true;
+      if (obj.usage || obj.stats) this.trace.setUsage(obj.usage || obj.stats);
+      const reply = typeof obj.response === 'string'
+        ? obj.response
+        : (typeof obj.result === 'string' ? obj.result : null);
+      if (reply && this.messages.length === 0 && !this.deltas) {
+        this.messages.push(reply);
+        out.push({ kind: 'delta', text: reply, replace: true });
+      }
+      return out;
+    }
+
     if (obj.type === 'error') {
       const msg = obj.message || obj.error?.message;
       if (msg) {
@@ -290,6 +442,7 @@ export class ChatStreamParser {
       : (typeof obj.result === 'string' ? obj.result : null);
     if (generic) {
       this.sawResponseActivity = true;
+      this.sawResult = true;
       this.messages.push(generic);
       out.push({ kind: 'delta', text: generic, replace: true });
     }
@@ -297,12 +450,27 @@ export class ChatStreamParser {
   }
 
   /**
-   * 汇总最终持久化到聊天记录里的助手文本与 native session ID
+   * 汇总最终持久化到聊天记录里的助手文本、native session ID 与过程 trace
    */
-  finalize(fullStdout = '', fullStderr = '') {
+  finalize(fullStdout = '', fullStderr = '', durationMs = null) {
     if (!this.structured && fullStdout && this.plainStdoutLines.length === 0) {
-      for (const line of String(fullStdout).split(/\r?\n/)) {
-        this.feedLine(line, false);
+      let consumedWhole = false;
+      const trimmed = String(fullStdout).trim();
+      if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            for (const ev of this._consumeEvent(parsed)) {
+              this.trace.recordChunk(ev);
+            }
+            consumedWhole = true;
+          }
+        } catch {}
+      }
+      if (!consumedWhole) {
+        for (const line of String(fullStdout).split(/\r?\n/)) {
+          this.feedLine(line, false);
+        }
       }
     }
     if (!this.sessionId) {
@@ -317,18 +485,34 @@ export class ChatStreamParser {
       text,
       sessionId: this.sessionId,
       structured: this.structured,
-      errorMessage: this.errorMessage
+      errorMessage: this.errorMessage,
+      trace: this.trace.toJson(durationMs)
     };
   }
 }
 
-export function decodeCliReply(agentId, stdout = '', stderr = '') {
+export function decodeCliReply(agentId, stdout = '', stderr = '', durationMs = null) {
   const parser = new ChatStreamParser(agentId);
-  for (const line of String(stdout).split(/\r?\n/)) {
-    parser.feedLine(line, false);
+  const trimmed = String(stdout).trim();
+  let consumedWhole = false;
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const ev of parser._consumeEvent(parsed)) {
+          parser.trace.recordChunk(ev);
+        }
+        consumedWhole = true;
+      }
+    } catch {}
+  }
+  if (!consumedWhole) {
+    for (const line of String(stdout).split(/\r?\n/)) {
+      parser.feedLine(line, false);
+    }
   }
   for (const line of String(stderr).split(/\r?\n/)) {
     parser.feedLine(line, true);
   }
-  return parser.finalize(stdout, stderr);
+  return parser.finalize(stdout, stderr, durationMs);
 }
