@@ -3,7 +3,7 @@ use serde_json::{json,Value};
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 use crate::{agent_params, agents, chat_store, command_writer, safe_exec::{self, Chunk, Request}, settings_store,
-    state_files::{self as files, text, Error, Result}, template_store};
+    state_files::{self as files, Error, Result}, template_store};
 
 #[derive(Default)]
 pub(crate) struct ChatService {

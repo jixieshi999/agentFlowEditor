@@ -71,9 +71,9 @@ pub(crate) fn router(app:Arc<HttpApp>)->Router {
 fn json_response(value:Value)->Response { Json(value).into_response() }
 fn forbidden()->Error { Error::new(401,"未授权：请提供有效的访问口令") }
 
-async fn dispatch(State(app):State<Arc<HttpApp>>,ConnectInfo(peer):ConnectInfo<SocketAddr>,MatchedPath(path):MatchedPath,
+async fn dispatch(State(app):State<Arc<HttpApp>>,ConnectInfo(peer):ConnectInfo<SocketAddr>,path:MatchedPath,
                   params:Option<AxumPath<HashMap<String,String>>>,req:Request)->Response {
-    let mut response=match handle(&app,peer,&path,params.map(|AxumPath(map)|map).unwrap_or_default(),req).await {
+    let mut response=match handle(&app,peer,path.as_str(),params.map(|AxumPath(map)|map).unwrap_or_default(),req).await {
         Ok(response)=>response,Err(error)=>error.into_response(),
     };
     response.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("no-store"));

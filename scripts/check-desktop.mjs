@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const read = (file) => readFileSync(new URL(`../${file}`, import.meta.url));
-const text = (file) => read(file).toString('utf8');
+const text = (file) => read(file).toString('utf8').replaceAll('\r\n', '\n');
 const json = (file) => JSON.parse(text(file));
 
 const config = json('src-tauri/tauri.conf.json');
