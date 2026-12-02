@@ -64,12 +64,13 @@ for (const line of workflow.split('\n')) {
   assert.doesNotMatch(line, /^ *\t/, 'YAML indentation contains a tab');
   assert.equal(line.match(/^ */)[0].length % 2, 0, 'YAML indentation must use two spaces');
 }
-for (const required of [/^on:\n  workflow_dispatch:/m, /^  push:\n    tags:\n      - 'v\*'/m, /^jobs:\n  web-tests:/m, /^  draft-release:\n    needs: build/m,
+for (const required of [/^on:\n  workflow_dispatch:/m, /^  push:\n    tags:\n      - 'v\*'/m, /^jobs:\n  web-tests:/m, /^  release:\n    needs: build/m,
   /os: windows-latest\n {12}platform: windows/, /os: macos-latest\n {12}platform: macos/, /os: ubuntu-22\.04\n {12}platform: linux/,
   /libwebkit2gtk-4\.1-dev/, /libayatana-appindicator3-dev/, /uses: actions\/setup-node@v4/, /uses: dtolnay\/rust-toolchain@stable/,
-  /uses: swatinem\/rust-cache@v2/, /uses: actions\/upload-artifact@v4/, /gh release create.*--draft/]) {
+  /uses: swatinem\/rust-cache@v2/, /uses: actions\/upload-artifact@v4/, /gh release create[^\n]*--verify-tag/]) {
   assert.match(workflow, required);
 }
+assert.doesNotMatch(workflow, /gh release create[^\n]*--draft/);
 const steps = ['npm test --prefix web', 'cargo test --manifest-path src-tauri/Cargo.toml', 'cargo tauri build', 'uses: actions/upload-artifact@v4'];
 let previous = -1;
 for (const step of steps) {

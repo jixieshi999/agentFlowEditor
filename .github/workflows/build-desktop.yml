@@ -3,8 +3,8 @@ name: Build desktop installers
 on:
   workflow_dispatch:
     inputs:
-      publish_draft:
-        description: Also upload installers to a draft release (select a v* tag)
+      publish_release:
+        description: Also publish installers to a public GitHub Release (select a v* tag)
         type: boolean
         default: false
   pull_request:
@@ -82,11 +82,11 @@ jobs:
             platform: linux
     steps:
       - name: Validate release input
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_draft }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
         shell: bash
         run: |
           if [[ "$GITHUB_REF" != refs/tags/v* ]]; then
-            echo 'Select an existing v* tag to upload a draft release.' >&2
+            echo 'Select an existing v* tag to publish a GitHub Release.' >&2
             exit 1
           fi
       - uses: actions/checkout@v4
@@ -119,12 +119,12 @@ jobs:
             src-tauri/target/release/bundle/rpm/*.rpm
             src-tauri/target/release/bundle/appimage/*.AppImage
 
-  draft-release:
+  release:
     needs: build
     concurrency:
-      group: desktop-draft-${{ github.ref }}
+      group: desktop-release-${{ github.ref }}
       cancel-in-progress: false
-    if: ${{ startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish_draft) }}
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish_release) }}
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -135,20 +135,21 @@ jobs:
           pattern: desktop-*
           path: installers
           merge-multiple: true
-      - name: Attach installers to draft release
+      - name: Publish public release with installers
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
           tag="$GITHUB_REF_NAME"
-          if is_draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
-            if [[ "$is_draft" != true ]]; then
-              echo 'A published release already exists for this tag.' >&2
-              exit 1
-            fi
-          else
-            gh release create "$tag" --verify-tag --draft --title "$tag" --generate-notes
-          fi
           mapfile -d '' assets < <(find installers -type f -print0)
-          gh release upload "$tag" "${assets[@]}" --clobber
+          if [[ ${#assets[@]} -eq 0 ]]; then
+            echo 'No installer assets found.' >&2
+            exit 1
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${assets[@]}" --clobber
+            gh release edit "$tag" --draft=false --latest
+          else
+            gh release create "$tag" "${assets[@]}" --verify-tag --title "$tag" --generate-notes --latest
+          fi
