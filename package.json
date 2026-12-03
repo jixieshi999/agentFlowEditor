@@ -1,6 +1,6 @@
 {
   "name": "agent-flow-editor",
-  "version": "1.0.0",
+  "version": "1.0.5",
   "description": "Agent Flow Editor (AFE) - Visual workflow orchestrator, DAG editor and monitoring dashboard for AI agents",
   "private": true,
   "scripts": {
@@ -8,7 +8,8 @@
     "dev": "npm run dev --prefix web",
     "test": "npm test --prefix web",
     "desktop:icons": "node scripts/generate-desktop-icons.mjs",
-    "desktop:check": "node scripts/check-desktop.mjs"
+    "desktop:check": "node scripts/check-desktop.mjs",
+    "version:sync": "node scripts/sync-version.mjs"
   },
   "keywords": [
     "agent",

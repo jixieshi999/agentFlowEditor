@@ -26,7 +26,9 @@ assert.deepEqual(capability.permissions, ['allow-desktop-context', 'allow-select
 console.log('Tauri config and capability JSON checks passed.');
 
 const cargo = text('src-tauri/Cargo.toml');
-assert.match(cargo, /^\[package\]\nname = "agent-flow-editor"\nversion = "1\.0\.0"/m);
+const cargoVersionMatch = cargo.match(/^\[package\]\nname = "agent-flow-editor"\nversion = "(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)"/m);
+assert.ok(cargoVersionMatch, 'Expected valid SemVer version in src-tauri/Cargo.toml');
+assert.equal(config.version, cargoVersionMatch[1], 'src-tauri/tauri.conf.json version must match src-tauri/Cargo.toml version');
 assert.match(cargo, /^tauri-build = \{ version = "2",/m);
 assert.match(cargo, /^tauri = \{ version = "2",/m);
 assert.match(cargo, /^tauri-plugin-dialog = "2"$/m);
@@ -67,11 +69,11 @@ for (const line of workflow.split('\n')) {
 for (const required of [/^on:\n  workflow_dispatch:/m, /^  push:\n    tags:\n      - 'v\*'/m, /^jobs:\n  web-tests:/m, /^  release:\n    needs: build/m,
   /os: windows-latest\n {12}platform: windows/, /os: macos-latest\n {12}platform: macos/, /os: ubuntu-22\.04\n {12}platform: linux/,
   /libwebkit2gtk-4\.1-dev/, /libayatana-appindicator3-dev/, /uses: actions\/setup-node@v4/, /uses: dtolnay\/rust-toolchain@stable/,
-  /uses: swatinem\/rust-cache@v2/, /uses: actions\/upload-artifact@v4/, /gh release create[^\n]*--verify-tag/]) {
+  /uses: swatinem\/rust-cache@v2/, /node scripts\/sync-version\.mjs/, /uses: actions\/upload-artifact@v4/, /gh release create[^\n]*--verify-tag/]) {
   assert.match(workflow, required);
 }
 assert.doesNotMatch(workflow, /gh release create[^\n]*--draft/);
-const steps = ['npm test --prefix web', 'cargo test --manifest-path src-tauri/Cargo.toml', 'cargo tauri build', 'uses: actions/upload-artifact@v4'];
+const steps = ['npm test --prefix web', 'cargo test --manifest-path src-tauri/Cargo.toml', 'node scripts/sync-version.mjs', 'cargo tauri build', 'uses: actions/upload-artifact@v4'];
 let previous = -1;
 for (const step of steps) {
   const position = workflow.indexOf(step);
@@ -127,7 +129,7 @@ for (const [type, size] of [['icp5', 32], ['ic07', 128], ['ic08', 256], ['ic09',
 assert.equal(offset, icns.length);
 console.log('Four PNG files, five ICO frames and five ICNS frames checked.');
 
-const scripts = ['scripts/generate-desktop-icons.mjs', 'scripts/check-desktop.mjs',
+const scripts = ['scripts/generate-desktop-icons.mjs', 'scripts/check-desktop.mjs', 'scripts/sync-version.mjs',
   'web/desktop-server.js', 'web/public/js/desktop-bridge.js', 'web/public/js/app.js', 'web/tests/desktop-bridge.test.js', 'web/tests/desktop-server.test.js'];
 for (const script of scripts) {
   const result = spawnSync(process.execPath, ['--check', script], { cwd: root, encoding: 'utf8' });

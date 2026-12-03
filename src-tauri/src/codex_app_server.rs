@@ -292,7 +292,7 @@ pub(crate) async fn run(
             "id": init_id,
             "method": "initialize",
             "params": {
-                "clientInfo": {"name": "agent-flow-editor", "title": "Agent Flow Editor", "version": "1.0.2"},
+                "clientInfo": {"name": "agent-flow-editor", "title": "Agent Flow Editor", "version": env!("CARGO_PKG_VERSION")},
                 "capabilities": Value::Null
             }
         }),

@@ -66,3 +66,34 @@ test('desktop service waits for its parent, serves the dashboard on a loopback p
   assert.deepEqual(await service.closed, [0, null]);
   await assert.rejects(fetch(origin, { signal: AbortSignal.timeout(3000) }));
 });
+
+test('sync-version updates Tauri, Cargo and package versions cleanly from tag strings', async (t) => {
+  const { normalizeSemver, syncDesktopVersions } = await import('../../scripts/sync-version.mjs');
+  assert.equal(normalizeSemver('v1.0.5'), '1.0.5');
+  assert.equal(normalizeSemver(' 1.2.3-rc.1 '), '1.2.3-rc.1');
+  assert.throws(() => normalizeSemver('not-a-version'), /Invalid SemVer/);
+
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'afe-ver-sync-'));
+  t.after(async () => { await rm(tmp, { recursive: true, force: true }); });
+  await mkdir(path.join(tmp, 'src-tauri'), { recursive: true });
+  await mkdir(path.join(tmp, 'web'), { recursive: true });
+  await writeFile(path.join(tmp, 'src-tauri', 'tauri.conf.json'), '{\n  "version": "1.0.0"\n}\n');
+  await writeFile(
+    path.join(tmp, 'src-tauri', 'Cargo.toml'),
+    '[package]\r\nname = "agent-flow-editor"\r\nversion = "1.0.0"\r\n\r\n[dependencies]\r\ntauri = { version = "2" }\r\n'
+  );
+  await writeFile(path.join(tmp, 'package.json'), '{\n  "version": "1.0.0"\n}\n');
+  await writeFile(path.join(tmp, 'web', 'package.json'), '{\n  "version": "1.0.0"\n}\n');
+
+  const res = syncDesktopVersions({ rootDir: tmp, version: 'v1.0.5', includePackageJson: true });
+  assert.equal(res.version, '1.0.5');
+  assert.equal(res.updated.length, 4);
+
+  const { readFile } = await import('node:fs/promises');
+  assert.equal(JSON.parse(await readFile(path.join(tmp, 'src-tauri', 'tauri.conf.json'), 'utf8')).version, '1.0.5');
+  const cargoText = await readFile(path.join(tmp, 'src-tauri', 'Cargo.toml'), 'utf8');
+  assert.match(cargoText, /version = "1\.0\.5"/);
+  assert.match(cargoText, /tauri = \{ version = "2" \}/);
+  assert.equal(JSON.parse(await readFile(path.join(tmp, 'package.json'), 'utf8')).version, '1.0.5');
+  assert.equal(JSON.parse(await readFile(path.join(tmp, 'web', 'package.json'), 'utf8')).version, '1.0.5');
+});

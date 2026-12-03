@@ -1,6 +1,6 @@
 [package]
 name = "agent-flow-editor"
-version = "1.0.0"
+version = "1.0.5"
 description = "Native desktop runtime for Agent Flow Editor"
 edition = "2021"
 license = "MIT"
