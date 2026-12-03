@@ -52,7 +52,7 @@ for (const permission of capability.permissions) {
   assert.match(lib, new RegExp(`fn ${command}\\(`));
   assert.match(lib, new RegExp(`generate_handler!\\[[^\\]]*\\b${command}\\b`));
 }
-for (const hook of ['mod http_server;', 'mod process_tree;', 'WebviewUrl::External(', '.on_navigation(', 'RunEvent::Exit', 'tauri_plugin_dialog::init()']) {
+for (const hook of ['mod http_server;', 'mod process_tree;', 'WebviewUrl::External(', '.disable_drag_drop_handler()', '.on_navigation(', 'RunEvent::Exit', 'tauri_plugin_dialog::init()']) {
   assert.ok(lib.includes(hook), `Missing ${hook}`);
 }
 assert.ok(text('src-tauri/src/main.rs').includes('agent_flow_editor_lib::run()'));

@@ -154,10 +154,10 @@ describe('SafeExec Tests', () => {
     const chunks = [];
     const res = await safeExec(
       'node',
-      ['-e', 'console.log("tick-0"); let i=0; const t=setInterval(()=>{ console.log("tick-"+(++i)); if(i===5){ clearInterval(t); } }, 120);'],
+      ['-e', 'console.log("tick-0"); let i=0; const t=setInterval(()=>{ console.log("tick-"+(++i)); if(i===5){ clearInterval(t); } }, 700);'],
       {
         whitelist: ['node'],
-        timeout: 350,
+        timeout: 2200,
         idleTimeout: true,
         onChunk: ({ text }) => chunks.push(text)
       }

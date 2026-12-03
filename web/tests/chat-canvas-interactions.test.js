@@ -254,3 +254,64 @@ test('loadChatSession renders immediately before model refresh, resists out-of-o
   assert.equal(app.activeChatId, 'b');
   assert.equal(renderedMessages?.[0]?.content, 'from B');
 });
+
+test('bindCanvasNodeEvents links cards on HTML5 dragover/drop via dataTransfer fallback and skips button dragstart', async () => {
+  const makeCard = (id) => {
+    const classes = new Set();
+    const handlers = {};
+    return {
+      dataset: { id },
+      handlers,
+      classList: {
+        add: (...c) => c.forEach(x => classes.add(x)),
+        remove: (...c) => c.forEach(x => classes.delete(x)),
+        toggle: (c, f) => { if (f === undefined ? !classes.has(c) : f) classes.add(c); else classes.delete(c); },
+        contains: (c) => classes.has(c)
+      },
+      addEventListener: (type, fn) => { handlers[type] = fn; }
+    };
+  };
+  const cardA = makeCard('task-a');
+  const cardB = makeCard('task-b');
+  const { app } = fixture(null, new Map(), {
+    querySelectorAll: (sel) => sel === '.canvas-node-card' ? [cardA, cardB] : []
+  });
+  app.canvasLayoutMode = 'serpentine';
+  const linked = [];
+  app.linkCanvasTasks = async (from, to) => { linked.push([from, to]); };
+
+  app.bindCanvasNodeEvents();
+
+  // Dragging starting on an inner button should be prevented
+  let buttonDragPrevented = false;
+  cardA.handlers.dragstart({
+    target: { closest: (s) => s.includes('button') ? {} : null },
+    preventDefault: () => { buttonDragPrevented = true; }
+  });
+  assert.equal(buttonDragPrevented, true);
+
+  // Valid dragstart sets dataTransfer, dragover prevents default, drop connects B <- A (A becomes child of B)
+  const dtStore = {};
+  const dataTransfer = {
+    setData: (k, v) => { dtStore[k] = v; },
+    getData: (k) => dtStore[k] || '',
+    effectAllowed: '',
+    dropEffect: ''
+  };
+  cardA.handlers.dragstart({ target: { closest: () => null }, dataTransfer });
+  assert.equal(dtStore['text/plain'], 'task-a');
+  assert.equal(cardA.classList.contains('dragging'), true);
+
+  let overPrevented = false;
+  cardB.handlers.dragover({ preventDefault: () => { overPrevented = true; }, dataTransfer });
+  assert.equal(overPrevented, true);
+  assert.equal(cardB.classList.contains('drag-over'), true);
+
+  cardA.handlers.dragend();
+  assert.equal(cardA.classList.contains('dragging'), false);
+
+  let dropPrevented = false;
+  await cardB.handlers.drop({ preventDefault: () => { dropPrevented = true; }, dataTransfer, altKey: false, shiftKey: false });
+  assert.equal(dropPrevented, true);
+  assert.deepEqual(linked, [['task-b', 'task-a']]);
+});

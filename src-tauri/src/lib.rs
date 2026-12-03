@@ -158,6 +158,7 @@ fn setup_desktop(app:&mut tauri::App)->std::result::Result<(),Box<dyn std::error
     WebviewWindowBuilder::new(app,"main",WebviewUrl::External(start))
         .title("Agent Flow Editor")
         .inner_size(1280.0,840.0)
+        .disable_drag_drop_handler()
         .on_navigation(move|destination|destination.origin()==origin_lock)
         .on_new_window(|_,_|tauri::webview::NewWindowResponse::Deny)
         .build()?;

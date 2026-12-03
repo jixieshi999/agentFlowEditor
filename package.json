@@ -1,6 +1,6 @@
 {
   "name": "agent-flow-editor",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Agent Flow Editor (AFE) - Visual workflow orchestrator, DAG editor and monitoring dashboard for AI agents",
   "private": true,
   "scripts": {

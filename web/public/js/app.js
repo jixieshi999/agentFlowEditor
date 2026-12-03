@@ -2573,20 +2573,27 @@ class AgentTaskBoardApp {
         });
       } else {
         node.addEventListener('dragstart', (e) => {
+          if (e.target?.closest?.('button, input, label')) {
+            e.preventDefault();
+            return;
+          }
           draggedId = node.dataset.id;
           node.classList.add('dragging');
-          e.dataTransfer.setData('text/plain', draggedId);
-          e.dataTransfer.effectAllowed = 'move';
+          if (e.dataTransfer) {
+            e.dataTransfer.setData('text/plain', draggedId);
+            e.dataTransfer.effectAllowed = 'move';
+          }
         });
 
         node.addEventListener('dragend', () => {
+          draggedId = null;
           node.classList.remove('dragging');
           document.querySelectorAll('.canvas-node-card').forEach(n => n.classList.remove('drag-over'));
         });
 
         node.addEventListener('dragover', (e) => {
           e.preventDefault();
-          e.dataTransfer.dropEffect = 'move';
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
           if (node.dataset.id !== draggedId) {
             node.classList.add('drag-over');
           }
@@ -2600,13 +2607,15 @@ class AgentTaskBoardApp {
           e.preventDefault();
           node.classList.remove('drag-over');
           const targetId = node.dataset.id;
-          if (!draggedId || draggedId === targetId) return;
+          const sourceId = draggedId || e.dataTransfer?.getData('text/plain');
+          draggedId = null;
+          if (!sourceId || sourceId === targetId) return;
 
           // Alt/Shift 拖动用于排序；普通拖动将被拖动卡片设为目标卡片的下级。
           if (e.altKey || e.shiftKey) {
-            await this.reorderCanvasTasks(draggedId, targetId);
+            await this.reorderCanvasTasks(sourceId, targetId);
           } else {
-            await this.linkCanvasTasks(targetId, draggedId);
+            await this.linkCanvasTasks(targetId, sourceId);
           }
         });
       }
