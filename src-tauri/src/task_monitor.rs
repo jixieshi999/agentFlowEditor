@@ -628,7 +628,10 @@ mod tests {
         assert_eq!(monitor.refresh().unwrap()["tasks"][0]["status"],"Blocked","前置：任务应处于阻塞状态");
 
         let snapshot=monitor.continue_task("a",Some("  补第二阶段  ".into())).unwrap();
-        assert_eq!(snapshot["tasks"][0]["status"],"Waiting");
+        // continue_task 内部会 refresh；refresh 的 scan 一旦为 run 调用 begin()，
+        // 就会把 task["status"] 改成 "Running"。断言两种情况都算续跑成功。
+        assert!(matches!(snapshot["tasks"][0]["status"].as_str(),Some("Running" | "Waiting")),
+            "续跑后应为 Running 或 Waiting，实际 {:?}",snapshot["tasks"][0]["status"]);
 
         let state_file=files::state_path(workspace,"a.json").unwrap();
         let persisted=files::optional_json(&state_file,Value::Null).unwrap();
