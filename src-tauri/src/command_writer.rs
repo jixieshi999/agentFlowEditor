@@ -42,6 +42,115 @@ pub(crate) fn task_prompt(task:&str, card:&Value) -> String {
         验证通过后按卡片契约写入参数文档（runId 取自 AGENT_TASK_RUN_ID），再写独立完成标记 {done}。阻塞时写 BLOCKED: 和原因。")
 }
 
+pub(crate) fn continue_prompt(
+    task: &str,
+    card: &Value,
+    resume_context_file: &Path,
+    resume_mode: &str,
+    instruction: Option<&str>,
+) -> String {
+    let doc = card["taskDoc"].as_str().unwrap_or("任务单");
+    let feedback = card["feedbackDoc"].as_str().unwrap_or("回馈文件");
+    let done = card["doneMarker"].as_str().unwrap_or("DONE");
+    let ctx = resume_context_file.to_string_lossy().replace('\\', "/");
+    let clean_note: String = instruction
+        .unwrap_or("")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(500)
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    let extra = if clean_note.is_empty() {
+        String::new()
+    } else {
+        format!(" 补充纠偏要求：{clean_note}。")
+    };
+    if resume_mode == "native" {
+        format!(
+            "继续执行未完成任务 {task}（保留当前会话上下文与工作区改动，先查阅断点上下文 {ctx} 了解失败现场与进度，勿重复已完成阶段）。先核对 AGENT_TASK_INPUT 与 {doc}，追加 PROGRESS: 到 {feedback}，全部通过后按契约写入参数文档（runId 取自 AGENT_TASK_RUN_ID）并写独立完成标记 {done}。{extra}"
+        )
+    } else {
+        format!(
+            "上一轮任务 {task} 未完成或失败，请从断点继续执行：先读取断点上下文 {ctx}（含已完成阶段 PROGRESS 与失败现场），检查当前工作区改动与 {doc}，接着剩余步骤推进，切勿覆盖已完成进度。追加 PROGRESS: 到 {feedback}，验证通过后写参数文档（runId 取自 AGENT_TASK_RUN_ID）并输出 {done}。{extra}"
+        )
+    }
+}
+
+pub(crate) fn resume_context_markdown(
+    task_id: &str,
+    card: &Value,
+    resume_mode: &str,
+    prior_error: Option<&str>,
+    prior_exit_code: Option<i32>,
+    progress_lines: &[String],
+    completed_stages: usize,
+    log_tail: &str,
+    instruction: Option<&str>,
+) -> String {
+    let title = card["title"].as_str().unwrap_or(task_id);
+    let task_doc = card["taskDoc"].as_str().unwrap_or("任务单");
+    let feedback_doc = card["feedbackDoc"].as_str().unwrap_or("回馈文件");
+    let done_marker = card["doneMarker"].as_str().unwrap_or("DONE");
+    let total_stages = card["totalStages"].as_u64();
+    let stage_summary = match total_stages {
+        Some(total) => format!("{completed_stages}/{total}"),
+        None => completed_stages.to_string(),
+    };
+    let progress_block = if progress_lines.is_empty() {
+        "- （暂无已记录的阶段 PROGRESS，请先检查工作区改动与反馈文档现状）".to_owned()
+    } else {
+        let start = progress_lines.len().saturating_sub(20);
+        progress_lines[start..].iter().map(|line| format!("- {line}")).collect::<Vec<_>>().join("\n")
+    };
+    let mut lines = vec![
+        format!("# 任务断点续跑上下文 ({task_id})"),
+        String::new(),
+        format!("- 任务标题：{title}"),
+        format!(
+            "- 续跑模式：{}",
+            if resume_mode == "native" { "原生会话续跑 (native)" } else { "上下文断点续跑 (context)" }
+        ),
+        format!("- 任务单文档：{task_doc}"),
+        format!("- 回馈文档：{feedback_doc}"),
+        format!("- 完成标记：{done_marker}"),
+    ];
+    if let Some(output_doc) = card["outputDoc"].as_str().filter(|s| !s.is_empty()) {
+        lines.push(format!("- 输出参数文档：{output_doc}"));
+    }
+    lines.extend([
+        String::new(),
+        "## 上一轮失败 / 中断信息".to_owned(),
+        format!("- 退出码：{}", prior_exit_code.map_or_else(|| "未知".to_owned(), |c| c.to_string())),
+        format!("- 原因：{}", prior_error.unwrap_or("任务此前未完成或被中断")),
+    ]);
+    if let Some(note) = instruction.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(String::new());
+        lines.push("## 人工补充纠偏说明".to_owned());
+        lines.push(note.to_owned());
+    }
+    lines.extend([
+        String::new(),
+        format!("## 已完成阶段进度 (已完成 {stage_summary})"),
+        progress_block,
+    ]);
+    let trimmed_log = log_tail.trim();
+    if !trimmed_log.is_empty() {
+        let rev: String = trimmed_log.chars().rev().take(4000).collect();
+        let tail: String = rev.chars().rev().collect();
+        lines.extend([String::new(), "## 上一轮运行日志尾部".to_owned(), "```text".to_owned(), tail, "```".to_owned()]);
+    }
+    lines.extend([
+        String::new(),
+        "## 续跑执行要求".to_owned(),
+        "1. 先检查当前工作区已有改动与上述已完成进度，**不要重复执行或覆盖已完成阶段**。".to_owned(),
+        "2. 从失败/中断点接着推进剩余步骤，逐阶段向回馈文档追加 `PROGRESS:`。".to_owned(),
+        "3. 验证通过后再写入输出参数（如有）及独立完成标记，彻底无法继续时再写入 `BLOCKED: 原因`。".to_owned(),
+        String::new(),
+    ]);
+    lines.join("\n")
+}
+
 pub(crate) fn format_line(command: &str, args:&[String]) -> String {
     std::iter::once(command).chain(args.iter().map(String::as_str)).map(|value|{
         if !value.is_empty() && value.chars().all(|c|!c.is_whitespace()&&!matches!(c,'"'|'\'')) { value.to_owned() }

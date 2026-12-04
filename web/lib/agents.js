@@ -57,7 +57,15 @@ export const DEFAULT_AGENTS = [
     command: null,
     versionArgs: ['--version'],
     wingetId: null,
-    manualInstall: 'WorkBuddy 暂无公认官方单一 CLI 二进制，请点击“手动指定路径”配置您本地封装的脚本或 CLI'
+    manualInstall: 'WorkBuddy 通过 codebuddy CLI 执行，请使用 CodeBuddy CLI 项；如需自定义封装脚本，可手动指定路径'
+  },
+  {
+    id: 'codebuddy',
+    name: 'CodeBuddy CLI',
+    command: 'codebuddy',
+    versionArgs: ['--version'],
+    wingetId: null,
+    manualInstall: '通过 npm 全局安装：npm install -g @tencent-ai/codebuddy-code'
   }
 ];
 
@@ -88,9 +96,28 @@ export function extractVersion(output = '') {
 /**
  * 在 Windows 下从 where 输出的多行路径中选择最适合的可执行文件
  */
+const RUNNABLE_WINDOWS_EXT = new Set(['.exe', '.cmd', '.bat', '.com']);
+
+/**
+ * `where.exe <name>` 在 npm 全局安装目录下可能只返回无扩展名的 sh 包装脚本
+ * （如 C:\nvm4w\nodejs\codebuddy），Node 无法直接 spawn 它，会报 ENOENT。
+ * 这里把无扩展名的候选替换成同目录下真实可执行的 .exe / .cmd / .bat。
+ */
+function expandRunnableWindowsPath(candidate) {
+  const ext = path.extname(candidate).toLowerCase();
+  if (RUNNABLE_WINDOWS_EXT.has(ext)) return candidate;
+  for (const tryExt of ['.exe', '.cmd', '.bat']) {
+    const full = candidate + tryExt;
+    try {
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
+    } catch {}
+  }
+  return candidate;
+}
+
 export function selectBestWindowsPath(lines = []) {
   if (!lines || lines.length === 0) return null;
-  const cleanLines = lines.map(l => l.trim()).filter(Boolean);
+  const cleanLines = lines.map(l => l.trim()).filter(Boolean).map(expandRunnableWindowsPath);
   if (cleanLines.length === 0) return null;
 
   // 优先 .exe
@@ -321,6 +348,45 @@ export function parseAgyModelsOutput(stdout) {
     }
   }
   return models;
+}
+
+/**
+ * codebuddy 的模型别名（跨版本稳定），作为解析失败时的兜底。
+ * 具体模型名（gpt-6.1-sol / grok-4.7 / gemini-3.8-flash …）**不要写死**：
+ * 同一台机器隔一天再跑，列表就从 gpt-5.6-sol / gemini-3.5-flash 换了一批。
+ */
+const CODEBUDDY_MODEL_ALIASES = {
+  'default-model': '默认模型',
+  'fast-model': '快速模型',
+  'balanced-model': '均衡模型',
+  'primary-model': '主力模型',
+  'deep-model': '深度思考模型'
+};
+
+/**
+ * 从 `codebuddy --help` 的 `--model` 说明里解析可用模型：
+ * `--model <model> ... Currently supported: (a, b, c)`
+ * 这是本地命令，不消耗额度，也不依赖登录状态。
+ */
+export function parseCodebuddyModelsOutput(text = '') {
+  const raw = String(text || '');
+  const match = raw.match(/Currently supported:\s*\(([^)]*)\)/i);
+  if (!match) return [];
+  const models = [];
+  for (const id of match[1].split(',').map(part => part.trim()).filter(Boolean)) {
+    if (models.some(m => m.id === id)) continue;
+    const alias = CODEBUDDY_MODEL_ALIASES[id];
+    models.push({ id, label: alias ? `${alias} (${id})` : id, source: 'cli' });
+  }
+  return models;
+}
+
+function withCustomModel(models, customModel) {
+  const list = (models || []).map(m => ({ ...m }));
+  if (customModel && !list.some(m => m.id === customModel)) {
+    list.push({ id: customModel, label: customModel, source: 'setting' });
+  }
+  return list;
 }
 
 /**
@@ -684,6 +750,31 @@ export class AgentRegistryService {
     }
 
     if (agent.id === 'codex') return readCodexModels();
+
+    if (agent.id === 'codebuddy') {
+      const cached = !refresh ? this.modelsCache.get('codebuddy') : null;
+      if (cached && (Date.now() - cached.at) < 600_000) {
+        return withCustomModel(cached.models, customModel);
+      }
+      if (detected?.status !== 'not_installed') {
+        try {
+          // `--help` 会打印当前版本支持的模型清单，比任何硬编码列表都新。
+          const res = await this.safeExecFn(cmd, ['--help'], {
+            whitelist: [cmd, 'codebuddy', 'codebuddy.cmd', 'cbc'].filter(Boolean),
+            timeout: 20000
+          });
+          const models = parseCodebuddyModelsOutput(`${res.stdout || ''}\n${res.stderr || ''}`);
+          if (models.length > 0) {
+            this.modelsCache.set('codebuddy', { at: Date.now(), models: models.map(m => ({ ...m })) });
+            return withCustomModel(models, customModel);
+          }
+        } catch {}
+      }
+      // 解析不到就给稳定别名，至少让用户能选，而不是空白下拉框。
+      const fallback = Object.entries(CODEBUDDY_MODEL_ALIASES)
+        .map(([id, label]) => ({ id, label: `${label} (${id})`, source: 'fallback' }));
+      return withCustomModel(fallback, customModel);
+    }
 
     // 默认内置建议模型列表
     if (agent.id === 'antigravity' || agentId === 'agy') {

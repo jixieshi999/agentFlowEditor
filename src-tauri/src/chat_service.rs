@@ -183,7 +183,7 @@ impl ChatService {
                     Ok(output) if output.code==Some(0) => break Ok(chat_stream_parser::decode_reply_with_trace(agent, &output.stdout, &output.stderr, turn_started.elapsed().as_millis() as u64)),
                     Ok(output) if output.cancelled => break Err(Error::new(409,"会话已停止")),
                     Ok(output) if output.timed_out => break Err(Error::new(408,"会话执行超时")),
-                    Ok(output) if session.is_some() && (stale_session(&output.stderr) || stale_session(&output.stdout)) => {
+                    Ok(output) if session.is_some() && (chat_stream_parser::is_stale_session(&output.stderr) || chat_stream_parser::is_stale_session(&output.stdout)) => {
                         session = None;
                         context = "history";
                         chat_store::update(root,id,&json!({"cliSessionId":null,"cliSessionAgent":null}))?;
@@ -313,7 +313,7 @@ impl ChatService {
                     }
                     Ok(output) if output.cancelled => break Err(Error::new(409, "会话已停止")),
                     Ok(output) if output.timed_out => break Err(Error::new(408, "会话执行超时")),
-                    Ok(output) if session.is_some() && (stale_session(&output.stderr) || stale_session(&output.stdout)) => {
+                    Ok(output) if session.is_some() && (chat_stream_parser::is_stale_session(&output.stderr) || chat_stream_parser::is_stale_session(&output.stdout)) => {
                         session = None;
                         context = "history";
                         chat_store::update(root,id,&json!({"cliSessionId":null,"cliSessionAgent":null}))?;
@@ -356,12 +356,9 @@ fn history(messages:&[Value],content:&str)->String {
     format!("遵守任务卡片与回馈协议。\n{}\n\n[当前用户提问]\n{content}",lines.join("\n"))
 }
 
+#[cfg(test)]
 fn stale_session(error:&str)->bool {
-    let error=error.to_ascii_lowercase();
-    ["no rollout found", "thread/resume failed", "failed to resume", "unexpected argument"]
-        .iter().any(|&phrase| error.contains(phrase))
-        || ((error.contains("session") || error.contains("conversation") || error.contains("thread"))
-            && ["not found", "no such", "expired", "invalid", "unknown", "unrecognized"].iter().any(|&phrase| error.contains(phrase)))
+    chat_stream_parser::is_stale_session(error)
 }
 
 #[cfg(test)]

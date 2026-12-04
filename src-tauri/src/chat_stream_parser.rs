@@ -576,9 +576,66 @@ pub(crate) fn decode_reply(agent: &str, stdout: &str, stderr: &str) -> (String, 
     (text, session)
 }
 
+fn bounded_log_slice(text: &str) -> String {
+    if text.len() <= 65536 {
+        return text.to_owned();
+    }
+    let head: String = text.chars().take(16384).collect();
+    let tail_rev: String = text.chars().rev().take(16384).collect();
+    let tail: String = tail_rev.chars().rev().collect();
+    format!("{head}\n{tail}")
+}
+
+pub(crate) fn extract_session_id(agent: &str, stdout: &str, stderr: &str) -> Option<String> {
+    let bounded_out = bounded_log_slice(stdout);
+    let bounded_err = bounded_log_slice(stderr);
+    let mut parser = StreamParser::new(agent);
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&bounded_out) {
+        parser.consume_event(Value::Object(map));
+    } else {
+        for line in bounded_out.lines() {
+            parser.feed_line(line, false);
+        }
+    }
+    for line in bounded_err.lines() {
+        parser.feed_line(line, true);
+    }
+    let (_, session, _) = parser.finalize(&bounded_out, &bounded_err);
+    session
+}
+
+pub(crate) fn is_stale_session(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    ["no rollout found", "thread/resume failed", "failed to resume", "unexpected argument"]
+        .iter().any(|&phrase| error.contains(phrase))
+        || ((error.contains("session") || error.contains("conversation") || error.contains("thread"))
+            && ["not found", "no such", "expired", "invalid", "unknown", "unrecognized"].iter().any(|&phrase| error.contains(phrase)))
+}
+
+/// 识别「CLI 未登录但退出码仍是 0」的静默失败。
+/// 与 Node 端 `detectAgentAuthError` 同源；只看 stderr，避免误判 agent 正常输出里的业务词。
+pub(crate) fn detect_agent_auth_error(raw: &str) -> Option<String> {
+    const HINTS: [&str; 5] = ["authentication required", "please use /login", "not logged in", "login required", "invalid api key"];
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() { continue; }
+        let lower = trimmed.to_ascii_lowercase();
+        if HINTS.iter().any(|hint| lower.contains(hint)) { return Some(trimmed.to_owned()); }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_auth_error_from_stderr_only() {
+        assert!(detect_agent_auth_error("Authentication required. Please use /login command to sign in").is_some());
+        assert!(detect_agent_auth_error("other output\nNOT LOGGED IN\n").is_some());
+        assert!(detect_agent_auth_error("").is_none());
+        assert!(detect_agent_auth_error("the code handles unauthorized requests").is_none());
+    }
 
     #[test]
     fn parses_agy_stream_json_with_result_object_and_trace() {

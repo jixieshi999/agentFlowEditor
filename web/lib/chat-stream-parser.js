@@ -516,3 +516,70 @@ export function decodeCliReply(agentId, stdout = '', stderr = '', durationMs = n
   }
   return parser.finalize(stdout, stderr, durationMs);
 }
+
+function boundedSlice(text) {
+  const s = String(text ?? '');
+  if (s.length <= 65536) return s;
+  return `${s.slice(0, 32768)}\n${s.slice(-32768)}`;
+}
+
+/**
+ * 从单次或流式 CLI 的 stdout/stderr 提取可续跑的原生会话/线程 ID。
+ */
+export function extractCliSessionId(agentId, stdout = '', stderr = '') {
+  const boundedOut = boundedSlice(stdout);
+  const boundedErr = boundedSlice(stderr);
+  return decodeCliReply(agentId, boundedOut, boundedErr).sessionId || null;
+}
+
+/**
+ * 识别「CLI 未登录 / 登录失效」这一类错误。
+ *
+ * 为什么单独拎出来：codebuddy 未登录时执行 `-p` 仍然以**退出码 0** 结束，
+ * 只在 stderr 打一行 `Authentication required. Please use /login command...`。
+ * 只看 exitCode 会把「一个字都没输出、文件一个没改」记成运行成功，
+ * 任务随后卡在「可能停滞」，人却以为是 agent 不干活。
+ *
+ * 只匹配窄特征，且调用方只用 stderr 文本，避免把 agent 输出里正常出现的
+ * "unauthorized" 之类业务词误判成失败。
+ */
+const AGENT_AUTH_ERROR_HINTS = [
+  'authentication required',
+  'please use /login',
+  'not logged in',
+  'login required',
+  'invalid api key',
+  'please run `codebuddy login`'
+];
+
+export function detectAgentAuthError(raw = '') {
+  const text = String(raw || '');
+  if (!text.trim()) return null;
+  for (const line of text.split(/[\r\n]+/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (AGENT_AUTH_ERROR_HINTS.some(hint => lower.includes(hint))) return trimmed;
+  }
+  return null;
+}
+
+/**
+ * 判断 CLI 退出错误是否因原生会话过期、不存在或拒绝 resume 参数引起。
+ */
+export function isStaleCliSessionError(raw = '') {
+  const lower = String(raw || '').toLowerCase();
+  if (!lower) return false;
+  if (
+    lower.includes('no rollout found') ||
+    lower.includes('thread/resume failed') ||
+    lower.includes('conversation not found') ||
+    lower.includes('session not found') ||
+    lower.includes('failed to resume') ||
+    lower.includes('unexpected argument')
+  ) {
+    return true;
+  }
+  return (lower.includes('session') || lower.includes('conversation') || lower.includes('thread'))
+    && ['not found', 'no such', 'expired', 'invalid', 'unknown', 'unrecognized'].some(k => lower.includes(k));
+}

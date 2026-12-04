@@ -3,10 +3,31 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { writeJsonAtomic } from './state-files.js';
 import { isProcessAlive, killProcessTree } from './safe-exec.js';
+import { extractCliSessionId, isStaleCliSessionError, detectAgentAuthError } from './chat-stream-parser.js';
 
 export const ACTIVE_RUN_STATUSES = new Set(['Queued', 'Starting', 'Running', 'RetryWaiting', 'AwaitingCompletion']);
 export const RUN_LABELS = { Queued: '排队中', Starting: '准备启动', Running: '运行中', RetryWaiting: '等待重试',
   AwaitingCompletion: '进程已退出，等待完成标记', Completed: '已完成', Failed: '执行失败', Cancelled: '已取消', Interrupted: '执行中断，待手动恢复' };
+
+function readTailText(filePath, maxBytes = 16384) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return '';
+    const stat = fs.statSync(filePath);
+    if (!stat.size) return '';
+    const start = Math.max(0, stat.size - maxBytes);
+    const len = stat.size - start;
+    const buf = Buffer.alloc(len);
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      fs.readSync(fd, buf, 0, len, start);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return buf.toString('utf8');
+  } catch {
+    return '';
+  }
+}
 
 function readWorkerStatus(statusFile) {
   try {
@@ -100,7 +121,15 @@ export class TaskRuns {
   }
   latest(workDirectory, taskId) { return this.history(workDirectory, taskId)[0] || null; }
 
-  enqueue(workDirectory, taskId, { maxRetries = 0, retryDelaySeconds = 5, fingerprint, requestId = null } = {}) {
+  enqueue(workDirectory, taskId, {
+    maxRetries = 0,
+    retryDelaySeconds = 5,
+    fingerprint,
+    requestId = null,
+    continueRequested = false,
+    continueInstruction = null,
+    resumeFrom = null
+  } = {}) {
     const latest = this.latest(workDirectory, taskId);
     if (latest && ACTIVE_RUN_STATUSES.has(latest.status)) return latest;
     // An orphaned process must finish before an interrupted task can be replayed.
@@ -108,10 +137,44 @@ export class TaskRuns {
       try { process.kill(latest.pid, 0); throw new Error('上次任务进程仍在运行，请结束原进程后恢复'); }
       catch (error) { if (error.code !== 'ESRCH') throw error; }
     }
+    const sourceRun = resumeFrom || latest;
     const now = new Date(Math.max(Date.now(), Date.parse(latest?.createdAt || 0) + 1)).toISOString();
-    const run = { runId: crypto.randomUUID(), requestId, taskId, workDirectory, fingerprint, status: 'Queued',
-      createdAt: now, queuedAt: now, startedAt: null, finishedAt: null, attempt: 0, attempts: [], pid: null,
-      maxRetries, retryDelaySeconds, retryAt: null, error: null, exitCode: null, previousRunId: latest?.runId || null };
+    const lastAttempt = sourceRun?.attempts?.at(-1) || null;
+    const run = {
+      runId: crypto.randomUUID(),
+      requestId,
+      taskId,
+      workDirectory,
+      fingerprint,
+      status: 'Queued',
+      createdAt: now,
+      queuedAt: now,
+      startedAt: null,
+      finishedAt: null,
+      attempt: 0,
+      attempts: [],
+      pid: null,
+      maxRetries,
+      retryDelaySeconds,
+      retryAt: null,
+      error: null,
+      exitCode: null,
+      previousRunId: latest?.runId || null,
+      continueRequested: Boolean(continueRequested),
+      continueInstruction: continueRequested && typeof continueInstruction === 'string'
+        ? (continueInstruction.trim() || null)
+        : null,
+      cliSessionId: continueRequested ? (sourceRun?.cliSessionId || null) : null,
+      cliSessionAgent: continueRequested ? (sourceRun?.cliSessionAgent || null) : null,
+      nativeFallbackUsed: false,
+      resumeMode: null,
+      resumeContextFile: null,
+      priorError: continueRequested ? (sourceRun?.error || null) : null,
+      priorExitCode: continueRequested ? (sourceRun?.exitCode ?? null) : null,
+      priorLogTail: continueRequested ? (lastAttempt?.logTail || sourceRun?.logTail || null) : null,
+      priorStdoutFile: continueRequested ? (lastAttempt?.stdoutFile || sourceRun?.stdoutFile || null) : null,
+      priorStderrFile: continueRequested ? (lastAttempt?.stderrFile || sourceRun?.stderrFile || null) : null
+    };
     this.save(run); this.runs.set(run.runId, run); this.changed(run);
     return run;
   }
@@ -144,12 +207,53 @@ export class TaskRuns {
     attempt.exitCode = result?.exitCode ?? null;
     attempt.errorType = result?.errorType || (result?.timedOut ? 'TimedOut' : result?.exitCode !== 0 ? 'ExitFailure' : null);
     run.exitCode = result?.exitCode ?? null;
+
+    const stdoutText = (result?.stdout || readTailText(attempt.stdoutFile || run.stdoutFile, 65536)).trim();
+    const stderrText = (result?.stderr || readTailText(attempt.stderrFile || run.stderrFile, 65536)).trim();
+    const foundSession = extractCliSessionId(run.cliSessionAgent || '', stdoutText, stderrText);
+    if (foundSession) {
+      run.cliSessionId = foundSession;
+      attempt.cliSessionId = foundSession;
+    }
+    const combinedTail = [stderrText, stdoutText].filter(Boolean).join('\n').slice(-4096);
+    if (combinedTail) {
+      attempt.logTail = combinedTail;
+      run.logTail = combinedTail;
+    }
+
+    // 有些 CLI（如 codebuddy）未登录时仍以退出码 0 结束，只在 stderr 留一行提示。
+    // 这里把这种「成功退出但什么都没干」识别成失败，否则看板会显示进程正常退出。
+    const authError = detectAgentAuthError(stderrText);
+    if (authError && !attempt.errorType && !aborted && !result?.aborted) {
+      attempt.errorType = 'AuthRequired';
+    }
+
     if (aborted || result?.aborted) {
       if (run.status !== 'Interrupted') run.status = 'Cancelled';
       run.finishedAt = attempt.finishedAt;
       run.error = run.status === 'Interrupted' ? '运行监控已中断，请手动恢复' : '任务已取消';
     } else if (attempt.errorType) {
-      const rawErr = (result?.stderr || result?.stdout || '').trim();
+      const rawErr = [stderrText, stdoutText].filter(Boolean).join('\n').trim();
+      if (attempt.errorType === 'AuthRequired') {
+        // 认证问题重试没有意义，直接终态，并给出可操作的下一步。
+        run.status = 'Failed';
+        run.error = `CLI 未登录或登录已失效（${(authError || rawErr).slice(0, 120)}），请先在终端完成登录再点「继续跑」`;
+        run.finishedAt = attempt.finishedAt;
+        return;
+      }
+      if (
+        attempt.errorType === 'ExitFailure'
+        && attempt.resumeMode === 'native'
+        && !run.nativeFallbackUsed
+        && isStaleCliSessionError(rawErr)
+      ) {
+        run.cliSessionId = null;
+        run.nativeFallbackUsed = true;
+        run.status = 'RetryWaiting';
+        run.retryAt = new Date().toISOString();
+        run.error = '原生 CLI 会话已过期，正在切换为断点上下文续跑';
+        return;
+      }
       const errLines = rawErr.split(/[\r\n]+/).map(s => s.trim()).filter(Boolean);
       const significant = errLines.filter(l => !l.toLowerCase().startsWith('warning:'));
       const firstErrLine = (significant.length > 0 ? significant : errLines).slice(0, 2).join('; ');

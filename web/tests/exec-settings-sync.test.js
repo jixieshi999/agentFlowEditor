@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createServer } from '../server.js';
 import { TaskExecStore } from '../lib/task-exec-store.js';
@@ -10,8 +11,7 @@ import { tokenizeCommandLine } from '../lib/task-command-line.js';
 import { assertExecWritePath } from '../lib/task-exec-sync.js';
 import { SettingsStore } from '../lib/settings-store.js';
 
-const base = path.resolve(import.meta.dirname, '../../.verification/agent-switch-sync-20261127/tests');
-fs.mkdirSync(base, { recursive: true });
+const base = fs.mkdtempSync(path.join(os.tmpdir(), `afe-exec-settings-${process.pid}-`));
 const prompt = '读取 AGENT_TASK_INPUT，再执行 "任务单"。输出使用 AGENT_TASK_RUN_ID。';
 const oldLine = argsToCommandLineText('agy', ['--effort', 'high', '--print', prompt]);
 const codex = { agent: 'CoDeX', model: 'fixture-codex-model', effort: 'max', permission: 'plan' };
@@ -29,7 +29,7 @@ async function fixture(t, { directory = 'work', settings = {}, run } = {}) {
   let server;
   t.after(async () => {
     for (const s of sessions) await s.close({ preserveDetached: false });
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 30 });
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   });
   new SettingsStore(path.join(data, 'settings.json')).save({ workDirectory: work, ...settings });
   function card(id, changes = {}, line = oldLine, feedback = '') {
