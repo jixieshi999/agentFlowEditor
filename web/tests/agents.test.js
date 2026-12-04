@@ -8,10 +8,12 @@ import {
   selectBestWindowsPath,
   detectAgent,
   parseAgyModelsOutput,
+  parseCodebuddyModelsOutput,
   AgentRegistryService,
   DEFAULT_AGENTS
 } from '../lib/agents.js';
 import { SettingsStore } from '../lib/settings-store.js';
+import { buildCommand, getAgentParamMapping } from '../lib/agent-params.js';
 import { createServer } from '../server.js';
 
 describe('Agent Registry & Detection Tests', () => {
@@ -63,6 +65,30 @@ describe('Agent Registry & Detection Tests', () => {
     assert.equal(selectBestWindowsPath(list4), 'C:\\tools\\agent');
   });
 
+  test('selectBestWindowsPath 把无扩展名的 sh 包装脚本换成同目录的 .cmd', () => {
+    // 实测：npm 全局安装的 codebuddy 在 C:\nvm4w\nodejs\ 下同时有
+    // `codebuddy`（sh 脚本）和 `codebuddy.cmd`，where.exe 只返回前者，
+    // Node 直接 spawn 会 ENOENT —— 这正是设置页检测不到的根因。
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `afe-agentpath-${process.pid}-`));
+    try {
+      const bare = path.join(dir, 'codebuddy');
+      fs.writeFileSync(bare, '#!/bin/sh\nexec node "$basedir/node_modules/cli.js" "$@"\n', 'utf8');
+      fs.writeFileSync(`${bare}.cmd`, '@echo off\r\n', 'utf8');
+
+      assert.equal(selectBestWindowsPath([bare]), `${bare}.cmd`, '应换成同目录的 .cmd');
+
+      const exe = path.join(dir, 'tool.exe');
+      fs.writeFileSync(exe, 'MZ', 'utf8');
+      assert.equal(selectBestWindowsPath([exe]), exe, '.exe 本身可执行，不应被替换');
+
+      const lonely = path.join(dir, 'lonely');
+      fs.writeFileSync(lonely, '', 'utf8');
+      assert.equal(selectBestWindowsPath([lonely]), lonely, '没有兄弟可执行文件时保持原样');
+    } finally {
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+    }
+  });
+
   test('detectAgent: installed status when command exists and version succeeds', async () => {
     const fakeAgent = {
       id: 'test-agent',
@@ -103,6 +129,48 @@ describe('Agent Registry & Detection Tests', () => {
     assert.equal(res.version, '2.3.4');
     assert.equal(res.isCustom, false);
     assert.equal(res.wingetId, 'Test.Agent');
+  });
+
+  test('codebuddy is registered, detectable and builds a port-0 non-interactive command', async () => {
+    const entry = DEFAULT_AGENTS.find(a => a.id === 'codebuddy');
+    assert.ok(entry, 'codebuddy 必须在注册表中');
+    assert.equal(entry.command, 'codebuddy');
+
+    const mockSafeExec = async (cmd, args) => {
+      if (cmd.includes('where') || cmd.includes('which')) {
+        return { exitCode: 0, stdout: 'C:\\nvm4w\\nodejs\\codebuddy.cmd\n', stderr: '', timedOut: false };
+      }
+      if (args.includes('--version')) {
+        return { exitCode: 0, stdout: '2.188.1\n', stderr: '', timedOut: false };
+      }
+      return { exitCode: 1, stdout: '', stderr: 'unknown', timedOut: false };
+    };
+
+    const res = await detectAgent(entry, null, { safeExecFn: mockSafeExec, platform: 'win32' });
+    assert.equal(res.status, 'installed');
+    assert.equal(res.version, '2.188.1');
+
+    const mapping = getAgentParamMapping('codebuddy');
+    assert.equal(mapping.id, 'codebuddy');
+    assert.equal(getAgentParamMapping('cbc').id, 'codebuddy');
+
+    const built = buildCommand('codebuddy', { permission: 'accept-edits' }, '执行任务');
+    assert.equal(built.command, 'codebuddy');
+    assert.deepEqual(built.args, ['--permission-mode', 'acceptEdits', '-p', '--port', '0', '执行任务']);
+
+    // codebuddy 非交互模式也会起本地监听，缺少 --port 0 会 EADDRINUSE
+    const portIndex = built.args.indexOf('--port');
+    assert.ok(portIndex > -1, '必须带 --port 参数');
+    assert.equal(built.args[portIndex + 1], '0');
+
+    // codebuddy 有原生 --effort（minimal/low/medium/high/xhigh/max），必须映射而不是隐藏
+    const withEffort = buildCommand('codebuddy', { model: 'gpt-6.1-sol', effort: 'high' }, '执行任务');
+    assert.deepEqual(withEffort.args.slice(0, 4), ['--model', 'gpt-6.1-sol', '--effort', 'high']);
+  });
+
+  test('registry has no duplicate executable commands', () => {
+    const commands = DEFAULT_AGENTS.filter(a => a.command).map(a => a.command);
+    assert.equal(new Set(commands).size, commands.length, `可执行命令重复: ${commands.join(',')}`);
   });
 
   test('detectAgent: not_installed status when command is not in PATH', async () => {
@@ -283,7 +351,12 @@ describe('Agent Registry & Detection Tests', () => {
 
     const results = await service.detectAll();
     assert.ok(Array.isArray(results));
-    assert.equal(results.length, 6);
+    // 注册表会随接入的 CLI 增长，断言关键 id 存在而不是绑定具体数量
+    const ids = results.map(a => a.id);
+    for (const expected of ['antigravity', 'codex', 'gemini', 'claude', 'deepseek', 'workbuddy', 'codebuddy']) {
+      assert.ok(ids.includes(expected), `注册表缺少 agent: ${expected}`);
+    }
+    assert.equal(new Set(ids).size, ids.length, 'agent id 不得重复');
 
     const agy = results.find(a => a.id === 'antigravity');
     assert.ok(agy);
@@ -296,7 +369,7 @@ describe('Agent Registry & Detection Tests', () => {
 
     // List returns cached results
     const cachedList = await service.list(false);
-    assert.equal(cachedList.length, 6);
+    assert.equal(cachedList.length, results.length);
     assert.equal(cachedList.find(a => a.id === 'antigravity').version, '1.4.9');
   });
 });
@@ -512,5 +585,54 @@ describe('Agent API HTTP Endpoints Integration Tests', () => {
     // Forced refresh invokes CLI again
     await service.listModels('antigravity', { refresh: true });
     assert.equal(modelCalls, 2);
+  });
+
+  test('parseCodebuddyModelsOutput 从 --help 解析模型清单，别名带中文标签', () => {
+    const sample = '  --model <model>  Model for the current session. Currently supported: (default-model, fast-model, gpt-6.1-sol, gpt-6.1-sol, grok-4.7)';
+    const parsed = parseCodebuddyModelsOutput(sample);
+    assert.deepEqual(parsed.map(m => m.id), ['default-model', 'fast-model', 'gpt-6.1-sol', 'grok-4.7'], '重复项应去重');
+    assert.equal(parsed[0].label, '默认模型 (default-model)');
+    assert.equal(parsed[0].source, 'cli');
+    assert.deepEqual(parseCodebuddyModelsOutput('nothing here'), []);
+    assert.deepEqual(parseCodebuddyModelsOutput(''), []);
+  });
+
+  test('listModels 用 codebuddy --help 拿实时模型，解析不到时退回稳定别名', async () => {
+    let helpCalls = 0;
+    const mockSafeExec = async (cmd, args) => {
+      if (cmd.includes('where') || cmd.includes('which')) {
+        return { exitCode: 0, stdout: 'C:\\nvm4w\\nodejs\\codebuddy.cmd\n', stderr: '', timedOut: false };
+      }
+      if (args[0] === '--version') return { exitCode: 0, stdout: '2.188.1\n', stderr: '', timedOut: false };
+      if (args[0] === '--help') {
+        helpCalls += 1;
+        return { exitCode: 0, stdout: '  --model <model> ... Currently supported: (default-model, gpt-6.1-sol)\n', stderr: '', timedOut: false };
+      }
+      return { exitCode: 1, stdout: '', stderr: '', timedOut: false };
+    };
+
+    const service = new AgentRegistryService({ safeExecFn: mockSafeExec, platform: 'win32' });
+    const models = await service.listModels('codebuddy');
+    assert.deepEqual(models.map(m => m.id), ['default-model', 'gpt-6.1-sol']);
+
+    await service.listModels('codebuddy');
+    assert.equal(helpCalls, 1, '缓存期内不应重复调用 CLI');
+
+    await service.listModels('codebuddy', { refresh: true });
+    assert.equal(helpCalls, 2, 'refresh 必须重新探测');
+
+    const broken = new AgentRegistryService({
+      safeExecFn: async (cmd, args) => {
+        if (cmd.includes('where') || cmd.includes('which')) {
+          return { exitCode: 0, stdout: 'C:\\nvm4w\\nodejs\\codebuddy.cmd\n', stderr: '', timedOut: false };
+        }
+        if (args[0] === '--version') return { exitCode: 0, stdout: '2.188.1\n', stderr: '', timedOut: false };
+        return { exitCode: 0, stdout: 'no model list here\n', stderr: '', timedOut: false };
+      },
+      platform: 'win32'
+    });
+    const fallback = await broken.listModels('codebuddy');
+    assert.ok(fallback.length > 0, '解析失败也必须给出可选项，不能是空白下拉框');
+    assert.ok(fallback.every(m => m.source === 'fallback'));
   });
 });

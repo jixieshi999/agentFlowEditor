@@ -1426,9 +1426,11 @@ class AgentTaskBoardApp {
                 <button class="btn btn-sm btn-start" data-id="${escapeHtml(t.id)}" title="${isEn ? 'Start immediately' : '立即启动'}">${isEn ? 'Start Now' : '立即启动'}</button>
               ` : t.startRequired ? `
                 <button class="btn btn-sm btn-start" data-id="${escapeHtml(t.id)}">${isEn ? 'Start' : '启动'}</button>
+              ` : this.canContinueTask(t) ? `
+                ${this.renderContinueActionsHtml(t, isEn)}
               ` : t.stopped ? `
                 <button class="btn btn-sm btn-resume" data-id="${escapeHtml(t.id)}">${isEn ? 'Resume' : '恢复'}</button>
-              ` : (t.status === 'Stale' || t.status === 'Blocked') ? `
+              ` : t.status === 'Stale' ? `
                 <button class="btn btn-sm btn-start" data-id="${escapeHtml(t.id)}" title="${isEn ? 'Click to restart this task' : '点击重新启动执行此任务'}">${isEn ? 'Start' : '启动'}</button>
                 <button class="btn btn-sm btn-stop" data-id="${escapeHtml(t.id)}">${isEn ? 'Stop' : '停止'}</button>
               ` : `
@@ -1478,9 +1480,11 @@ class AgentTaskBoardApp {
                 <button class="btn btn-sm btn-start" data-id="${escapeHtml(t.id)}" title="${isEn ? 'Start immediately' : '立即启动'}">${isEn ? 'Start Now' : '立即启动'}</button>
               ` : t.startRequired ? `
                 <button class="btn btn-sm btn-start" data-id="${escapeHtml(t.id)}">${isEn ? 'Start' : '启动'}</button>
+              ` : this.canContinueTask(t) ? `
+                ${this.renderContinueActionsHtml(t, isEn)}
               ` : t.stopped ? `
                 <button class="btn btn-sm btn-resume" data-id="${escapeHtml(t.id)}">${isEn ? 'Resume' : '恢复'}</button>
-              ` : (t.status === 'Stale' || t.status === 'Blocked') ? `
+              ` : t.status === 'Stale' ? `
                 <button class="btn btn-sm btn-start" data-id="${escapeHtml(t.id)}" title="${isEn ? 'Click to restart this task' : '点击重新启动执行此任务'}">${isEn ? 'Start' : '启动'}</button>
                 <button class="btn btn-sm btn-stop" data-id="${escapeHtml(t.id)}">${isEn ? 'Stop' : '停止'}</button>
               ` : `
@@ -3722,6 +3726,36 @@ class AgentTaskBoardApp {
     } catch {}
   }
 
+  /**
+   * 两个设置页下拉框以前在 index.html 里写死，新增 agent（codebuddy）后永远选不到，
+   * 于是"获取模型列表"拿到的是别的 agent 的空结果。改为跟注册表同源。
+   */
+  async populateAgentSelects() {
+    let agents = [];
+    try {
+      const response = await fetch('/api/agents');
+      const data = await response.json();
+      if (Array.isArray(data?.agents)) agents = data.agents;
+    } catch {}
+    if (!agents.length && Array.isArray(this._cachedAgentsList)) agents = this._cachedAgentsList;
+    if (!agents.length) return;
+
+    for (const id of ['cfg-default-agent-select', 'cfg-agent-default-select']) {
+      const select = document.getElementById(id);
+      if (!select) continue;
+      const current = select.value;
+      select.innerHTML = agents.map(a => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.name || a.id)}</option>`).join('');
+      const desired = current || this.settings?.defaultAgent || '';
+      if (agents.some(a => a.id === desired)) select.value = desired;
+      else if (agents.some(a => a.id === 'codebuddy')) select.value = 'codebuddy';
+    }
+
+    const perAgent = document.getElementById('cfg-agent-default-select');
+    if (perAgent && perAgent.value !== this._currentEditingAgentDefaultId) {
+      perAgent.dispatchEvent(new Event('change'));
+    }
+  }
+
   async fetchAgentModels(agentId, refresh = false) {
     const suffix = refresh ? '?refresh=1' : '';
     const response = await fetch(`/api/agents/${encodeURIComponent(agentId)}/models${suffix}`);
@@ -4933,6 +4967,10 @@ class AgentTaskBoardApp {
           </div>
         `}
 
+        ${this.canContinueTask(t) ? `<div class="drawer-continue-bar">
+          ${this.renderContinueActionsHtml(t, isEn)}
+        </div>` : ''}
+
         ${t.execution ? `<div class="task-chain-box">
           <strong>${escapeHtml(t.execution.label)}</strong> · ${isEn ? `Attempt ${t.execution.attempt || 0}` : `第 ${t.execution.attempt || 0} 次尝试`}<br>
           <span class="form-hint">${isEn ? 'Run: ' : '运行：'}${escapeHtml(t.execution.runId)}${t.execution.pid ? ` · PID ${t.execution.pid}` : ''}</span>
@@ -5661,6 +5699,62 @@ class AgentTaskBoardApp {
     }
   }
 
+  canContinueTask(task) {
+    return Boolean(task) && ['Blocked', 'TimedOut', 'Stopped'].includes(task.status);
+  }
+
+  renderContinueActionsHtml(t, isEn = _getLanguage() === 'en') {
+    if (!this.canContinueTask(t)) return '';
+    return `
+      <button class="btn btn-sm btn-continue" data-id="${escapeHtml(t.id)}" title="${isEn ? 'Continue from the previous run' : '从上次中断处继续执行'}">${isEn ? 'Continue' : '继续跑'}</button>
+      <button class="btn btn-sm btn-restart" data-id="${escapeHtml(t.id)}" title="${isEn ? 'Run again from scratch' : '重新完整执行一次'}">${isEn ? 'Rerun' : '重新跑'}</button>
+    `;
+  }
+
+  promptContinueInstruction(task) {
+    const isEn = _getLanguage() === 'en';
+    if (typeof window === 'undefined' || typeof window.prompt !== 'function') {
+      return { cancelled: false, instruction: null };
+    }
+    const hint = task?.cliSessionId
+      ? (isEn
+        ? 'A previous session will be resumed.\nOptional note for the agent (leave empty to continue directly):'
+        : '将从上次会话继续。\n可选补充说明（留空直接继续）：')
+      : (isEn
+        ? 'Optional note for the agent (leave empty to continue directly):'
+        : '可选补充说明（留空直接继续）：');
+    const input = window.prompt(hint, '');
+    if (input === null) return { cancelled: true, instruction: null };
+    return { cancelled: false, instruction: input.trim() || null };
+  }
+
+  async handleContinueTask(id) {
+    const task = this.snapshot?.tasks?.find(t => t.id === id);
+    const { cancelled, instruction } = this.promptContinueInstruction(task);
+    if (cancelled) return;
+    await this.continueTask(id, instruction);
+  }
+
+  async continueTask(id, instruction = null) {
+    try {
+      const res = await fetch(`/api/tasks/${encodeURIComponent(id)}/continue`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instruction: instruction || null })
+      });
+      if (res.ok) {
+        const snapshot = await res.json();
+        this.handleSnapshot(snapshot);
+        showToast(_getLanguage() === 'en' ? 'Task continued' : '已继续执行该任务');
+      } else {
+        const data = await res.json().catch(() => ({}));
+        showToast(data.error || (_getLanguage() === 'en' ? 'Failed to continue' : '继续执行失败'));
+      }
+    } catch {
+      showToast(_getLanguage() === 'en' ? 'Operation failed' : '操作失败');
+    }
+  }
+
   async resumeTask(id) {
     try {
       const res = await fetch(`/api/tasks/${encodeURIComponent(id)}/resume`, { method: 'POST' });
@@ -5812,6 +5906,8 @@ class AgentTaskBoardApp {
     const standardDefaults = {
       antigravity: { model: 'gemini-3.8-flash-high', effort: 'high', permission: 'ask' },
       codex: { model: 'gpt-6.1-sol', effort: '', permission: 'ask' },
+      // codebuddy 的模型清单由 CLI 实时提供，默认留空让它用 CLI 自带默认值，不写死具体模型名
+      codebuddy: { model: '', effort: '', permission: 'accept-edits' },
       gemini: { model: 'gemini-2.5-pro', effort: '', permission: 'ask' },
       claude: { model: 'claude-3-7-sonnet-20250219', effort: '', permission: 'ask' }
     };
@@ -5930,6 +6026,8 @@ class AgentTaskBoardApp {
     }
 
     loadAgentValues(sel.value);
+    // 静态 HTML 里只有老 agent；这里按注册表补齐（含 codebuddy）。
+    this.populateAgentSelects();
   }
 
   bindProxySettingsUI() {
@@ -8057,6 +8155,10 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
       } else if (btn.classList.contains('btn-cancel-schedule')) {
         e.stopPropagation();
         this.cancelScheduleTasks([id]);
+      } else if (btn.classList.contains('btn-continue')) {
+        this.handleContinueTask(id);
+      } else if (btn.classList.contains('btn-restart')) {
+        this.startTask(id);
       } else if (btn.classList.contains('btn-start')) {
         this.startTask(id);
       } else if (btn.classList.contains('btn-stop')) {
@@ -8111,6 +8213,20 @@ agy --print "先读取环境变量 AGENT_TASK_INPUT 指向的输入文档，再�
       if (editSchedBtn && this.activeTask?.task?.id) {
         e.stopPropagation();
         this.openScheduleModal([this.activeTask.task.id]);
+        return;
+      }
+      const continueBtn = e.target.closest('.btn-continue');
+      if (continueBtn) {
+        e.stopPropagation();
+        const continueId = continueBtn.dataset.id || this.activeTask?.task?.id;
+        if (continueId) this.handleContinueTask(continueId);
+        return;
+      }
+      const restartBtn = e.target.closest('.btn-restart');
+      if (restartBtn) {
+        e.stopPropagation();
+        const restartId = restartBtn.dataset.id || this.activeTask?.task?.id;
+        if (restartId) this.startTask(restartId);
         return;
       }
       const addBtn = e.target.closest('.btn-add-tag-inline');
