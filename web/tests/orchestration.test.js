@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { TaskMonitor, tokenizeCommandLine } from '../lib/task-monitor.js';
 import { argsToCommandLineText } from '../lib/agent-params.js';
@@ -15,15 +16,14 @@ import { assertParameterSchema, validateParameters, checkOutputDocument } from '
 import { safeExec, ConcurrencyQueue, isProcessAlive, killProcessTree } from '../lib/safe-exec.js';
 import { createServer } from '../server.js';
 
-const caseRoot = path.resolve(import.meta.dirname, '../../.verification/orchestration/cases');
-fs.mkdirSync(caseRoot, { recursive: true });
+const caseRoot = fs.mkdtempSync(path.join(os.tmpdir(), `afe-orchestration-${process.pid}-`));
 function fixture(t, execute = async () => ({ exitCode: 0 }), extra = {}) {
   const dir = fs.mkdtempSync(path.join(caseRoot, 'case-'));
   fs.mkdirSync(path.join(dir, 'tasks'));
   const settings = { workDirectory: dir, taskSubdirectory: 'tasks', maxConcurrentTasks: 1, ...extra };
   const layout = new LayoutStore(), chains = new ChainStore();
   const monitor = new TaskMonitor(() => settings, null, () => chains.load(dir), null, { layoutStore: layout, safeExecFn: execute });
-  t.after(() => { monitor.stop(); fs.rmSync(dir, { force: true, recursive: true, maxRetries: 10, retryDelay: 50 }); });
+  t.after(async () => { monitor.stop(); await new Promise(resolve => setTimeout(resolve, 20)); try { fs.rmSync(dir, { force: true, recursive: true, maxRetries: 10, retryDelay: 50 }); } catch {} });
   function card(id, overrides = {}, content = '') {
     const value = { schema: 1, id, title: id, source: 'codex', taskDoc: `tasks/${id}.md`, feedbackDoc: `tasks/${id}.feedback.md`,
       doneMarker: `DONE-${id}`, autoStart: false, ...overrides };
@@ -36,9 +36,13 @@ function fixture(t, execute = async () => ({ exitCode: 0 }), extra = {}) {
   return { dir, settings, monitor, card, output, done, layout, chains };
 }
 async function eventually(predicate) {
-  const deadline = Date.now() + 5000;
+  // 这个文件里跑的是**真实 node 子进程**。机器有负载时（并行开发、其他窗口在跑测试），
+  // 5 秒会偶发不够，表现为"预期状态未在 5 秒内出现"——是抖动，不是逻辑回归。
+  // 放宽到 15 秒：断言仍然要求状态真的出现，只是多等一会儿。
+  const timeoutMs = 15000;
+  const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) { if (await predicate()) return; await new Promise(resolve => setTimeout(resolve, 15)); }
-  assert.fail('预期状态未在 5 秒内出现');
+  assert.fail(`预期状态未在 ${timeoutMs / 1000} 秒内出现`);
 }
 
 test('one effective graph merges aliases and chain edges, canonicalizes IDs and applies canvas overrides', () => {

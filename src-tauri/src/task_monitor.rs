@@ -175,6 +175,36 @@ impl Monitor {
         self.signal();
         self.refresh()
     }
+
+    /// Node 端 `POST /api/tasks/:id/continue` 的 Rust 对应实现。
+    /// 不改 Control 枚举：continue 是 Monitor 的独立方法，避免影响 control() 的 17 个匹配点。
+    pub fn continue_task(self:&Arc<Self>,id:&str,instruction:Option<String>)->Result<Arc<Value>> {
+        self.refresh()?;
+        let root=self.core().root();
+        let (card_id,mut state,fingerprint,settings)={
+            let core=self.core();
+            let card=core.card(id)?;
+            let (state,fingerprint)=load_state(&root,card)?;
+            (card.id().to_owned(),state,fingerprint,core.settings.clone())
+        };
+        let runs=task_runs::load(&root)?;
+        let prior=task_runs::latest(&runs,&card_id);
+        if prior.is_some_and(task_runs::active) { return Err(Error::new(409,"任务正在执行或排队中")); }
+        if state["lastStatus"]=="Completed" { return Err(Error::invalid("任务已完成，无需继续执行")); }
+        let clean=instruction.unwrap_or_default().chars().filter(|c|!c.is_control()).collect::<String>();
+        let clean=clean.trim().chars().take(1000).collect::<String>();
+        arm(&mut state); // arm 内部会调用 reset_state，清掉上一轮的终态
+        state["continueRequested"]=json!(true);
+        state["continueInstruction"]=if clean.is_empty(){Value::Null}else{json!(clean)};
+        state["continueFromRunId"]=prior.map(|run| run["runId"].clone()).unwrap_or(Value::Null);
+        {
+            let core=self.core();
+            let card=core.card(&card_id)?;
+            persist_state(&root,card,&state,&fingerprint,&settings)?;
+        }
+        self.signal();
+        self.refresh()
+    }
 }
 
 impl Core {
@@ -323,10 +353,14 @@ impl Core {
                 if run["engine"] != "native-rust" || run["fingerprint"] != entry.fingerprint {
                     continue;
                 }
+                // 续跑优先原生会话；没有可用会话 ID 就降级为断点上下文。
+                if run["continueRequested"]==true && !run["resumeMode"].is_string() {
+                    run["resumeMode"]=json!(if run["cliSessionId"].is_string(){"native"}else{"context"});
+                }
                 let run_id = text(run, "runId");
                 let cancel = CancellationToken::new();
                 match task_runs::begin(run, &entry.card, &root, &entry.input, &entry.input_files) {
-                    Ok(input) => match build_request(entry, &root, &self.settings, &input, &run_id, cancel.clone()) {
+                    Ok(input) => match build_request(entry, &root, &self.settings, &input, run, &run_id, cancel.clone()) {
                         Ok(request) => {
                             self.active.insert(run_id.clone(), cancel);
                             launches.push(Launch { root: root.clone(), run_id, request });
@@ -520,7 +554,7 @@ fn display(entry:&Entry,parents:&[String],run:Option<&Value>,tags:&Value,root:&P
     task
 }
 
-fn build_request(entry:&Entry,root:&Path,settings:&Value,input:&Path,run_id:&str,cancel:CancellationToken)->Result<safe_exec::Request> {
+fn build_request(entry:&Entry,root:&Path,settings:&Value,input:&Path,run:&Value,run_id:&str,cancel:CancellationToken)->Result<safe_exec::Request> {
     let mut env=settings_store::proxy_env(settings);
     env.insert("AGENT_TASK_INPUT".into(),input.to_string_lossy().into_owned());
     env.insert("AGENT_TASK_RUN_ID".into(),run_id.into());
@@ -529,16 +563,33 @@ fn build_request(entry:&Entry,root:&Path,settings:&Value,input:&Path,run_id:&str
     let saved=task_exec_store::get(root,entry.card.id())?;
     let effective=agent_params::effective(&entry.card.meta,&saved,settings);
     let agent=effective["agent"].as_str().unwrap_or("antigravity");
-    let prompt=command_writer::task_prompt(entry.card.id(),&entry.card.meta);
-    let argv=preset.as_ref().filter(|preset|preset["settingsSynced"]!=true)
+    let mut prompt=command_writer::task_prompt(entry.card.id(),&entry.card.meta);
+    let continuing=run["continueRequested"]==true;
+    if continuing {
+        // 写断点上下文，再让 agent 从断点继续；native 会话失效时 mode 为 context。
+        let resume_mode=text(run,"resumeMode");
+        let mode=if resume_mode.is_empty(){"context"}else{resume_mode.as_str()};
+        let instruction=run["continueInstruction"].as_str().filter(|s|!s.is_empty());
+        let prior_error=run["error"].as_str().filter(|s|!s.is_empty());
+        let prior_code=run["exitCode"].as_i64().and_then(|code|i32::try_from(code).ok());
+        let ctx=files::state_path(root,format!("runs/{run_id}.attempt-{}.resume-context.md",run["attempt"].as_u64().unwrap_or(0)+1))?;
+        let progress:Vec<String>=Vec::new();
+        let markdown=command_writer::resume_context_markdown(entry.card.id(),&entry.card.meta,mode,
+            prior_error,prior_code,&progress,0,&text(run,"logTail"),instruction);
+        files::write_text(&ctx,&markdown,false)?;
+        prompt=command_writer::continue_prompt(entry.card.id(),&entry.card.meta,&ctx,mode,instruction);
+    }
+    // 续跑必须忽略用户存过的命令行，否则"看起来续跑了，其实跑的还是旧命令"。
+    let argv=preset.as_ref().filter(|preset|preset["settingsSynced"]!=true && !continuing)
         .and_then(|preset|preset["commandLineText"].as_str()).filter(|text|!text.is_empty()).map(command_writer::tokenize).transpose()?;
     let (command,args)=if let Some(argv)=argv {
         let mut argv=argv.into_iter();
         let command=argv.next().ok_or_else(||Error::invalid("命令为空"))?;
         (command,argv.collect())
     } else {
-        let prompt=preset.as_ref().and_then(|preset|preset["managedPrompt"].as_str()).unwrap_or(&prompt);
-        (agents::executable(agent,settings)?,agent_params::args(agent,&effective,prompt,None,false)?)
+        let effective_prompt=preset.as_ref().and_then(|preset|preset["managedPrompt"].as_str())
+            .filter(|_|!continuing).unwrap_or(prompt.as_str());
+        (agents::executable(agent,settings)?,agent_params::args(agent,&effective,effective_prompt,None,false)?)
     };
     let timeout=entry.card.value("maxWatchHours").as_f64().unwrap_or(30.0).clamp(0.01,168.0);
     Ok(safe_exec::Request {command,whitelist:agents::whitelist(settings),args,cwd:entry.card.repo_root.clone(),env,
@@ -562,5 +613,26 @@ mod tests {
         assert_eq!(scheduled["tasks"][0]["isScheduled"],true);
         let stopped=monitor.control(&["a".into()],Control::Stop).unwrap();
         assert_eq!(stopped["tasks"][0]["status"],"Stopped");
+    }
+
+    #[tokio::test]
+    async fn continue_task_restarts_a_blocked_task_and_persists_instruction() {
+        let dir=tempfile::tempdir().unwrap();
+        let workspace=dir.path();
+        files::write_json(&workspace.join("tasks/a.json"),&json!({
+            "schema":1,"id":"a","source":"codebuddy","title":"a","autoStart":true,
+            "feedbackDoc":"a.md","doneMarker":"DONE-a"
+        })).unwrap();
+        files::write_text(&workspace.join("a.md"),"BLOCKED: 卡住了\n",false).unwrap();
+        let monitor=Monitor::open(SettingsStore::new(Some(workspace.join("settings"))),Some(workspace)).unwrap();
+        assert_eq!(monitor.refresh().unwrap()["tasks"][0]["status"],"Blocked","前置：任务应处于阻塞状态");
+
+        let snapshot=monitor.continue_task("a",Some("  补第二阶段  ".into())).unwrap();
+        assert_eq!(snapshot["tasks"][0]["status"],"Waiting");
+
+        let state_file=files::state_path(workspace,"a.json").unwrap();
+        let persisted=files::optional_json(&state_file,Value::Null).unwrap();
+        assert_eq!(persisted["state"]["continueRequested"],true);
+        assert_eq!(persisted["state"]["continueInstruction"],"补第二阶段","说明应去空格后落盘");
     }
 }

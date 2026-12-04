@@ -256,6 +256,10 @@ async fn handle(app:&Arc<HttpApp>,peer:SocketAddr,route:&str,params:HashMap<Stri
         }
         (Method::POST,"/api/tasks/{id}/start")=>(*monitor.control(&[id.into()],Control::Start)?).clone(),
         (Method::POST,"/api/tasks/{id}/resume")=>(*monitor.control(&[id.into()],Control::Resume)?).clone(),
+        (Method::POST,"/api/tasks/{id}/continue")=>{
+            let instruction=body["instruction"].as_str().map(str::to_owned);
+            (*monitor.continue_task(&id,instruction)?).clone()
+        },
         (Method::POST,"/api/tasks/{id}/stop")=>(*monitor.control(&[id.into()],Control::Stop)?).clone(),
         (Method::POST,"/api/tasks/{id}/archive")=>(*monitor.control(&[id.into()],Control::Archive(body["archived"]!=false))?).clone(),
         (Method::POST,"/api/tasks/start-batch")=>(*monitor.control(&strings(&body["ids"]),Control::Start)?).clone(),
@@ -660,6 +664,7 @@ const ROUTES: &[(&str, MethodFilter)] = &[
     ("/api/tasks/cancel-schedule",MethodFilter::POST),
     ("/api/tasks/{id}/stop",MethodFilter::POST),
     ("/api/tasks/{id}/resume",MethodFilter::POST),
+    ("/api/tasks/{id}/continue",MethodFilter::POST),
     ("/api/tasks/{id}/archive",MethodFilter::POST),
     ("/api/tags",MethodFilter::GET),
     ("/api/tasks/{id}/tags",MethodFilter::PUT),

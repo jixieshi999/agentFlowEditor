@@ -5,10 +5,10 @@ import EventEmitter from 'node:events';
 import { parseCard } from './card-parser.js';
 import { evaluateTask } from './task-evaluator.js';
 import { parseFeedback } from './feedback-parser.js';
-import { readTaskCommandAt, buildTaskPrompt } from './command-writer.js';
+import { readTaskCommandAt, buildTaskPrompt, buildContinuePrompt, buildResumeContextMarkdown } from './command-writer.js';
 import { buildPresetCommand, getPresetPrompt, taskCommandPath } from './task-exec-sync.js';
 import { tokenizeCommandLine } from './task-command-line.js';
-import { buildCommand, resolveEffectiveSettings, getAgentParamMapping, normalizeAgentId, detectAgentFromCommand, sanitizeSettingsForAgent } from './agent-params.js';
+import { appendSessionResumeArgs, buildCommand, isValidCliSessionId, resolveEffectiveSettings, getAgentParamMapping, normalizeAgentId, detectAgentFromCommand, sanitizeSettingsForAgent } from './agent-params.js';
 import { buildTaskGraph } from './task-graph.js';
 import { validateParameters, checkOutputDocument } from './parameter-contract.js';
 import { TaskRuns, ACTIVE_RUN_STATUSES, RUN_LABELS } from './task-runs.js';
@@ -615,6 +615,9 @@ export class TaskMonitor extends EventEmitter {
               archived: Boolean(s.Archived ?? s.archived),
               executionRequested: Boolean(s.ExecutionRequested ?? s.executionRequested),
               executionRequestId: s.ExecutionRequestId || s.executionRequestId || null,
+              continueRequested: Boolean(s.ContinueRequested ?? s.continueRequested),
+              continueInstruction: s.ContinueInstruction || s.continueInstruction || null,
+              continueFromRunId: s.ContinueFromRunId || s.continueFromRunId || null,
               scheduledAt: s.ScheduledAt || s.scheduledAt || null,
               autoTriggeredAt: s.AutoTriggeredAt || s.autoTriggeredAt || null,
               completedAt: s.CompletedAt || s.completedAt || null,
@@ -666,6 +669,9 @@ export class TaskMonitor extends EventEmitter {
         Archived: entry.state.archived,
         ExecutionRequested: entry.state.executionRequested === true,
         ExecutionRequestId: entry.state.executionRequestId || null,
+        ContinueRequested: entry.state.continueRequested === true,
+        ContinueInstruction: entry.state.continueInstruction || null,
+        ContinueFromRunId: entry.state.continueFromRunId || null,
         ScheduledAt: entry.state.scheduledAt || null,
         AutoTriggeredAt: entry.state.autoTriggeredAt || null,
         CompletedAt: entry.state.completedAt,
@@ -698,6 +704,9 @@ export class TaskMonitor extends EventEmitter {
       started: false,
       executionRequested: false,
       executionRequestId: null,
+      continueRequested: false,
+      continueInstruction: null,
+      continueFromRunId: null,
       scheduledAt: null,
       autoTriggeredAt: null,
       archived: false,
@@ -933,9 +942,50 @@ export class TaskMonitor extends EventEmitter {
       entry.state.watchStartedAt = new Date().toISOString();
       if (this.safeExecFn) entry.state.executionRequested = true;
       entry.state.executionRequestId = crypto.randomUUID();
+      entry.state.continueRequested = false;
+      entry.state.continueInstruction = null;
+      entry.state.continueFromRunId = null;
       this.resetTerminal(entry.state);
       this.saveState(entry, settings.workDirectory);
     }
+    this.armScheduleTimer();
+    return this.refresh();
+  }
+
+  async continueTask(id, { instruction = null } = {}) {
+    await this.refresh();
+    const settings = this.getSettings();
+    const entry = this.findEntry(id);
+    if (!entry) {
+      const err = new Error('任务不存在');
+      err.status = 404;
+      throw err;
+    }
+    const latest = this.runs.latest(settings.workDirectory, entry.id);
+    if (latest && ACTIVE_RUN_STATUSES.has(latest.status)) {
+      const err = new Error('任务正在执行或排队中');
+      err.status = 409;
+      throw err;
+    }
+    if (entry.state.lastStatus === 'Completed') {
+      const err = new Error('任务已完成，无需继续执行');
+      err.status = 400;
+      throw err;
+    }
+    const cleanInstruction = typeof instruction === 'string' && instruction.trim()
+      ? instruction.trim().slice(0, 1000)
+      : null;
+    entry.state.started = true;
+    entry.state.stopped = false;
+    entry.state.scheduledAt = null;
+    entry.state.watchStartedAt = new Date().toISOString();
+    if (this.safeExecFn) entry.state.executionRequested = true;
+    entry.state.executionRequestId = crypto.randomUUID();
+    entry.state.continueRequested = true;
+    entry.state.continueInstruction = cleanInstruction;
+    entry.state.continueFromRunId = latest?.runId || null;
+    this.resetTerminal(entry.state);
+    this.saveState(entry, settings.workDirectory);
     this.armScheduleTimer();
     return this.refresh();
   }
@@ -976,6 +1026,9 @@ export class TaskMonitor extends EventEmitter {
       entry.state.stopped = false;
       entry.state.started = false;
       entry.state.executionRequested = false;
+      entry.state.continueRequested = false;
+      entry.state.continueInstruction = null;
+      entry.state.continueFromRunId = null;
       this.resetTerminal(entry.state);
       this.saveState(entry, settings.workDirectory);
     }
@@ -1084,10 +1137,17 @@ export class TaskMonitor extends EventEmitter {
       const run = this.runs.enqueue(settings.workDirectory, entry.id, {
         fingerprint: entry.state.executionFingerprint || entry.fingerprint,
         requestId: entry.state.executionRequestId,
+        continueRequested: entry.state.continueRequested === true,
+        continueInstruction: entry.state.continueInstruction || null,
+        resumeFrom: latest,
         maxRetries: entry.card.maxRetries ?? settings.taskMaxRetries ?? 0,
         retryDelaySeconds: entry.card.retryDelaySeconds ?? settings.taskRetryDelaySeconds ?? 5
       });
-      entry.state.started = true; entry.state.executionRequested = false;
+      entry.state.started = true;
+      entry.state.executionRequested = false;
+      entry.state.continueRequested = false;
+      entry.state.continueInstruction = null;
+      entry.state.continueFromRunId = null;
       if (!requested) entry.state.autoTriggeredAt = new Date().toISOString();
       entry.state.lastStatus = 'Waiting'; entry.run = run; entry.message = RUN_LABELS[run.status];
       this.saveState(entry, settings.workDirectory);
@@ -1111,12 +1171,100 @@ export class TaskMonitor extends EventEmitter {
     return entry.parameterErrors.join('；') || null;
   }
 
+  prepareAttemptContinuation(entry, run, card, settings, resolvedAgent, canModifyFlags) {
+    const runDir = path.join(run.workDirectory, '.state', 'runs');
+    const priorAttempt = run.attempts?.length > 1 ? run.attempts.at(-2) : null;
+    const priorSessionAgent = run.cliSessionAgent ? normalizeAgentId(run.cliSessionAgent) : null;
+    const supportsNative = ['antigravity', 'codex', 'gemini', 'claude'].includes(resolvedAgent);
+    const canUseNative = Boolean(
+      run.cliSessionId
+      && !run.nativeFallbackUsed
+      && isValidCliSessionId(run.cliSessionId)
+      && supportsNative
+      && (!priorSessionAgent || priorSessionAgent === resolvedAgent)
+      && canModifyFlags
+    );
+    const resumeMode = canUseNative ? 'native' : 'context';
+    const resumeContextFile = path.join(runDir, `${run.runId}.attempt-${run.attempt}.resume-context.md`);
+
+    const wholeFeedback = this.readFeedbackDocument(card.feedbackDoc, entry.cardPath);
+    const progress = wholeFeedback.readable
+      ? parseFeedback(wholeFeedback.content, card)
+      : { completedStages: 0, progressLines: [] };
+
+    const readTail = (filePath) => {
+      try {
+        if (!filePath || !fs.existsSync(filePath)) return '';
+        const text = fs.readFileSync(filePath, 'utf8');
+        return text.slice(-4096);
+      } catch {
+        return '';
+      }
+    };
+    const logTail = run.attempt > 1
+      ? (run.logTail || priorAttempt?.logTail || readTail(priorAttempt?.stderrFile) || readTail(priorAttempt?.stdoutFile))
+      : (run.priorLogTail || readTail(run.priorStderrFile) || readTail(run.priorStdoutFile));
+    const priorError = run.attempt > 1 ? run.error : run.priorError;
+    const priorExitCode = run.attempt > 1 ? run.exitCode : run.priorExitCode;
+
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(
+      resumeContextFile,
+      buildResumeContextMarkdown({
+        taskId: card.id,
+        title: card.title,
+        taskDocRel: card.taskDoc,
+        feedbackDocRel: card.feedbackDoc,
+        doneMarker: card.doneMarker,
+        outputDoc: card.outputDoc,
+        resumeMode,
+        priorError,
+        priorExitCode,
+        completedStages: progress.completedStages || 0,
+        totalStages: card.totalStages || null,
+        progressLines: progress.progressLines || [],
+        logTail,
+        instruction: run.continueInstruction || null
+      }),
+      'utf8'
+    );
+
+    const prompt = buildContinuePrompt({
+      taskId: card.id,
+      taskDocRel: card.taskDoc,
+      feedbackDocRel: card.feedbackDoc,
+      doneMarker: card.doneMarker,
+      inputFile: run.inputFile,
+      outputDoc: card.outputDoc,
+      parameterVersion: card.parameterVersion,
+      outputSchema: card.outputSchema,
+      runId: run.runId,
+      resumeContextFile,
+      resumeMode,
+      instruction: run.continueInstruction || null
+    });
+
+    return { resumeMode, resumeContextFile, prompt };
+  }
+
   async executeRun(run, hooks) {
     const entry = this.findEntry(run.taskId);
     if (!entry || run.workDirectory !== this.getSettings().workDirectory) throw new Error('任务工作目录已切换');
     const card = entry.card, settings = this.getSettings();
-    run.inputFile = path.join(run.workDirectory, '.state', 'runs', `${run.runId}.attempt-${run.attempt}.input.json`);
-    if (run.attempts?.length) run.attempts.at(-1).inputFile = run.inputFile;
+    const runDir = path.join(run.workDirectory, '.state', 'runs');
+    const statusFile = path.join(runDir, `${run.runId}.attempt-${run.attempt}.worker.json`);
+    const stdoutFile = path.join(runDir, `${run.runId}.attempt-${run.attempt}.stdout.log`);
+    const stderrFile = path.join(runDir, `${run.runId}.attempt-${run.attempt}.stderr.log`);
+    run.inputFile = path.join(runDir, `${run.runId}.attempt-${run.attempt}.input.json`);
+    run.stdoutFile = stdoutFile;
+    run.stderrFile = stderrFile;
+    if (run.attempts?.length) {
+      const curAttempt = run.attempts.at(-1);
+      curAttempt.inputFile = run.inputFile;
+      curAttempt.statusFile = statusFile;
+      curAttempt.stdoutFile = stdoutFile;
+      curAttempt.stderrFile = stderrFile;
+    }
     writeJsonAtomic(run.inputFile, { schema: 1, runId: run.runId, taskId: card.id,
       inputParameters: entry.inputParameters || {}, inputParameterFiles: entry.inputParameterFiles || {} });
     run.feedbackBaseline = feedbackBaseline(card.feedbackDoc, card);
@@ -1124,15 +1272,41 @@ export class TaskMonitor extends EventEmitter {
     run.outputBaseline = { hash: previousOutput.hash || null, mtimeMs: previousOutput.mtimeMs || 0 };
     entry.state.watchStartedAt = new Date().toISOString();
     this.runs.save(run); this.saveState(entry, run.workDirectory);
+
     const stored = readTaskCommandAt(taskCommandPath(entry.cardPath, card.id));
     let tokens = stored?.commandLineText ? tokenizeCommandLine(stored.commandLineText) : null;
-    const prompt = buildTaskPrompt({ taskId: card.id, taskDocRel: card.taskDoc, feedbackDocRel: card.feedbackDoc, doneMarker: card.doneMarker,
+    const isContinuation = Boolean(run.continueRequested || run.attempt > 1);
+    let prompt = buildTaskPrompt({ taskId: card.id, taskDocRel: card.taskDoc, feedbackDocRel: card.feedbackDoc, doneMarker: card.doneMarker,
       inputFile: run.inputFile, outputDoc: card.outputDoc, parameterVersion: card.parameterVersion, outputSchema: card.outputSchema, runId: run.runId });
+
+    const overrides = this.taskExecStore?.get(run.workDirectory, card.id) || {};
+    const commandAgentKey = (!stored?.settingsSynced && tokens?.length)
+      ? detectAgentFromCommand(tokens[0] || '', settings.agentCustomPaths)
+      : null;
+    const effectiveMeta = resolveEffectiveSettings({
+      agentId: commandAgentKey || normalizeAgentId(card.agent || card.source || settings.defaultAgent || 'antigravity'),
+      card,
+      overrides,
+      defaults: settings
+    });
+    const resolvedAgent = normalizeAgentId(effectiveMeta.effectiveValues.agent);
+    const canModifyFlags = !stored || Boolean(stored.settingsSynced) || Boolean(commandAgentKey);
+
+    let cont = null;
+    if (isContinuation) {
+      cont = this.prepareAttemptContinuation(entry, run, card, settings, resolvedAgent, canModifyFlags);
+      prompt = cont.prompt;
+      run.resumeMode = cont.resumeMode;
+      run.resumeContextFile = cont.resumeContextFile;
+      if (run.attempts?.length) {
+        run.attempts.at(-1).resumeMode = cont.resumeMode;
+        run.attempts.at(-1).resumeContextFile = cont.resumeContextFile;
+      }
+    }
+
     if (stored?.settingsSynced) {
-      const overrides = this.taskExecStore?.get(run.workDirectory, card.id);
-      const effective = resolveEffectiveSettings({ card, overrides, defaults: settings });
-      const agent = effective.agent.value;
-      const built = buildPresetCommand(agent, sanitizeSettingsForAgent(agent, effective.effectiveValues), getPresetPrompt(stored, settings), settings);
+      const effectivePrompt = cont ? cont.prompt : getPresetPrompt(stored, settings);
+      const built = buildPresetCommand(resolvedAgent, sanitizeSettingsForAgent(resolvedAgent, effectiveMeta.effectiveValues), effectivePrompt, settings);
       tokens = [built.command, ...built.args];
     } else if (tokens?.length) {
       // Refresh only the application's generated prompt; custom command arguments
@@ -1147,19 +1321,15 @@ export class TaskMonitor extends EventEmitter {
       if (generated && tokens.at(-1) === generated) tokens[tokens.length - 1] = prompt;
 
       const rawExe = tokens[0] || '';
-      const commandAgentKey = detectAgentFromCommand(rawExe, settings.agentCustomPaths);
       const fallbackAgentKey = normalizeAgentId(card.agent || card.source || settings.defaultAgent || 'antigravity');
-      const overrides = this.taskExecStore?.get(run.workDirectory, card.id) || {};
-      const effective = resolveEffectiveSettings({ agentId: commandAgentKey || fallbackAgentKey, card, overrides, defaults: settings });
-      const targetAgent = normalizeAgentId(effective.effectiveValues.agent);
 
       // If user/card switched to another agent (e.g. agy -> codex) while command.txt still holds the old CLI,
       // rebuild the command for the target agent using the preserved prompt so mismatched flags/models are never sent.
-      if (commandAgentKey && targetAgent && targetAgent !== commandAgentKey) {
-        const preservedPrompt = generated ? prompt : getPresetPrompt(stored, settings);
-        const cleanTargetValues = sanitizeSettingsForAgent(targetAgent, effective.effectiveValues);
+      if (commandAgentKey && resolvedAgent && resolvedAgent !== commandAgentKey) {
+        const preservedPrompt = (generated || cont) ? prompt : getPresetPrompt(stored, settings);
+        const cleanTargetValues = sanitizeSettingsForAgent(resolvedAgent, effectiveMeta.effectiveValues);
         const rebuilt = buildCommand(
-          { id: targetAgent, customPath: settings.agentCustomPaths?.[targetAgent] },
+          { id: resolvedAgent, customPath: settings.agentCustomPaths?.[resolvedAgent] },
           cleanTargetValues,
           preservedPrompt
         );
@@ -1167,7 +1337,7 @@ export class TaskMonitor extends EventEmitter {
       } else {
         const exeLower = path.basename(rawExe).toLowerCase();
         const agentKey = commandAgentKey || fallbackAgentKey;
-        const sanitizedEffective = sanitizeSettingsForAgent(agentKey, effective.effectiveValues);
+        const sanitizedEffective = sanitizeSettingsForAgent(agentKey, effectiveMeta.effectiveValues);
         const effectiveModel = sanitizedEffective.model;
         const effectiveEffort = sanitizedEffective.effort;
 
@@ -1290,7 +1460,7 @@ export class TaskMonitor extends EventEmitter {
             tokens.splice(insertIdx, 0, '-m', effectiveModel);
           }
           if (effectiveEffort) {
-            applyCodexReasoningEffort(tokens, effectiveEffort, effective.effort.source !== 'default');
+            applyCodexReasoningEffort(tokens, effectiveEffort, effectiveMeta.effort.source !== 'default');
           }
         } else if (['gemini', 'gemini.cmd', 'gemini.exe'].includes(exeLower)) {
           let eIdx;
@@ -1340,17 +1510,15 @@ export class TaskMonitor extends EventEmitter {
       }
     }
     if (!tokens?.length) {
-      const overrides = this.taskExecStore?.get(run.workDirectory, card.id) || {};
-      const effective = resolveEffectiveSettings({ card, overrides, defaults: settings });
-      const agent = effective.agent.value;
-      const effectiveVals = sanitizeSettingsForAgent(agent, effective.effectiveValues);
-      const command = buildCommand({ id: agent, customPath: settings.agentCustomPaths?.[agent] }, effectiveVals, prompt);
+      const effectiveVals = sanitizeSettingsForAgent(resolvedAgent, effectiveMeta.effectiveValues);
+      const command = buildCommand({ id: resolvedAgent, customPath: settings.agentCustomPaths?.[resolvedAgent] }, effectiveVals, prompt);
       tokens = [command.command, ...command.args];
     }
-    const runDir = path.join(run.workDirectory, '.state', 'runs');
-    const statusFile = path.join(runDir, `${run.runId}.attempt-${run.attempt}.worker.json`);
-    const stdoutFile = path.join(runDir, `${run.runId}.attempt-${run.attempt}.stdout.log`);
-    const stderrFile = path.join(runDir, `${run.runId}.attempt-${run.attempt}.stderr.log`);
+    if (cont?.resumeMode === 'native') {
+      appendSessionResumeArgs(resolvedAgent, tokens, run.cliSessionId);
+    }
+    run.cliSessionAgent = resolvedAgent;
+    this.runs.save(run);
     // Custom commands receive the same immutable input snapshot through the environment.
     return this.safeExecFn(tokens[0], tokens.slice(1), {
       ...hooks,
@@ -1364,6 +1532,10 @@ export class TaskMonitor extends EventEmitter {
         ...buildProxyEnv(settings),
         AGENT_TASK_INPUT: run.inputFile,
         AGENT_TASK_RUN_ID: run.runId,
+        ...(cont ? {
+          AGENT_TASK_RESUME_CONTEXT: cont.resumeContextFile,
+          AGENT_TASK_RESUME_MODE: cont.resumeMode
+        } : {}),
         GEMINI_CLI_TRUST_WORKSPACE: 'true'
       },
       whitelist: [tokens[0]], allowMultiline: true, maxArgLength: 131072,

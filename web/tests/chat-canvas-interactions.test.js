@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import vm from 'node:vm';
 import { formatLocalDate, formatRelativeTime, formatDateTime, escapeHtml } from '../public/js/utils.js';
 import { SettingsStore } from '../lib/settings-store.js';
@@ -29,7 +31,7 @@ function fixture(fetch, nodes = new Map(), documentExtra = {}) {
 }
 
 test('Agy protocol example passes the actual prompt immediately after --print', () => {
-  const store = new SettingsStore(new URL('../../.verification/unused-settings.json', import.meta.url).pathname);
+  const store = new SettingsStore(path.join(os.tmpdir(), `afe-unused-settings-${process.pid}.json`));
   const prompt = store.generateAgentPrompt({ workDirectory: process.cwd(), taskSubdirectory: 'tasks' });
   const command = prompt.split(/\r?\n/).find(line => line.startsWith('agy '));
   const tokens = tokenizeCommandLine(command);
