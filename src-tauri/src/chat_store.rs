@@ -1,5 +1,6 @@
 use std::{collections::BTreeSet,fs,path::{Path,PathBuf}};
 use serde_json::{json,Value};
+use sha2::{Digest,Sha256};
 use crate::state_files::{self as files,array,id,text,Error,Result};
 
 pub(crate) struct Chat { pub meta:Value,pub messages:Vec<Value> }
@@ -30,7 +31,7 @@ pub(crate) fn list(root:&Path)->Result<Vec<Value>> {
         if let Ok(Chat {meta,..})=get(root,chat) {
             out.push(json!({"id":meta["id"],"title":meta["title"],"agent":meta["agent"],"model":meta["model"],"effort":meta["effort"],
                 "permission":meta["permission"],"createdAt":meta["createdAt"],"updatedAt":meta["updatedAt"],
-                "cliSessionId":meta["cliSessionId"],"cardCount":array(&meta["cardIds"]).len()}));
+                "cliSessionId":meta["cliSessionId"],"contextTaskId":meta["contextTaskId"],"contextTaskTitle":meta["contextTaskTitle"],"cardCount":array(&meta["cardIds"]).len()}));
         }
     }
     out.sort_by(|a,b|text(b,"updatedAt").cmp(&text(a,"updatedAt")));
@@ -39,11 +40,37 @@ pub(crate) fn list(root:&Path)->Result<Vec<Value>> {
 
 pub(crate) fn create(root:&Path,body:&Value)->Result<Value> {
     let name=format!("chat-{}",uuid::Uuid::new_v4());
+    create_named(root,body,&name,None)
+}
+
+pub(crate) fn for_task(root:&Path,task:&Value,settings:&Value)->Result<Value> {
+    let workspace=root.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let workspace=workspace.to_lowercase();
+    let name=format!("task-chat-{:x}",Sha256::digest(format!("{}\n{}",workspace,text(task,"id")).as_bytes()));
+    match get(root,&name) {
+        Ok(chat)=>return Ok(chat.meta),
+        Err(error) if error.status==404=>{},
+        Err(error)=>return Err(error),
+    }
+    match create_named(root,settings,&name,Some(task)) {
+        Err(error) if error.status==409=>Ok(get(root,&name)?.meta),
+        result=>result,
+    }
+}
+
+fn create_named(root:&Path,body:&Value,name:&str,task:Option<&Value>)->Result<Value> {
     let now=files::now();
     let title=body["title"].as_str().map(str::trim).filter(|s|!s.is_empty()).unwrap_or("新对话");
-    let meta=json!({"type":"meta","id":name,"title":title,"agent":body["agent"].as_str().unwrap_or("antigravity"),
+    let mut meta=json!({"type":"meta","id":name,"title":title,"agent":body["agent"].as_str().unwrap_or("antigravity"),
         "model":body["model"],"effort":body["effort"],"permission":body["permission"],"createdAt":now,
         "updatedAt":now,"cliSessionId":null,"cardIds":[]});
+    if let Some(task)=task {
+        meta["contextTaskId"]=task["id"].clone();
+        meta["contextTaskTitle"]=task["title"].clone();
+        meta["title"]=json!(format!("💬 {}",text(task,"title")));
+        meta["permission"]=json!("plan");
+    }
     files::write_text(&path(root,&name)?,&format!("{}\n",serde_json::to_string(&meta)?),false)?;
     Ok(meta)
 }
@@ -72,6 +99,7 @@ pub(crate) fn update(root:&Path,chat:&str,patch:&Value)->Result<Value> {
             .filter(|id|seen.insert((*id).to_owned())).collect();
         data.meta["cardIds"]=json!(merged);
     }
+    if data.meta["contextTaskId"].is_string() {data.meta["permission"]=json!("plan");}
     data.meta["updatedAt"]=json!(files::now());
     save(root,chat,&data)?;
     Ok(data.meta)

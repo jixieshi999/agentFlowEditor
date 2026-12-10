@@ -20,6 +20,7 @@ import { TagStore } from './lib/tag-store.js';
 import { writeTaskCommandFile, readTaskCommandAt } from './lib/command-writer.js';
 import { ChatStore } from './lib/chat-store.js';
 import { ChatService } from './lib/chat-service.js';
+import { readTaskChatDocument, taskDiscussionPrompt, taskChatContinuation } from './lib/task-chat.js';
 import { safeExec } from './lib/safe-exec.js';
 import { buildTaskGraph, assertAcyclicGraph } from './lib/task-graph.js';
 import { TaskContractStore } from './lib/task-contract-store.js';
@@ -89,7 +90,17 @@ export function createServer(options = {}) {
     chatStore,
     safeExecFn: options.safeExecFn,
     agentService,
-    settingsStore
+    settingsStore,
+    taskContextProvider: (workDirectory, taskId) => {
+      if (path.resolve(workDirectory) !== path.resolve(currentSettings.workDirectory)) throw new Error('工作目录已切换，请重新打开卡片讨论');
+      const entry = monitor.findEntry(taskId);
+      const task = monitor.currentSnapshot?.tasks?.find(t => t.id === taskId);
+      if (!entry?.card || !task) throw new Error('关联任务不存在或不可访问');
+      return taskDiscussionPrompt(task,
+        readTaskChatDocument(entry.card, entry.card.taskDoc),
+        readTaskChatDocument(entry.card, entry.card.feedbackDoc, { tail: true }),
+        readTaskChatDocument(entry.card, entry.card.outputDoc, { limit: 4000 }));
+    }
   });
 
   const app = express();
@@ -1074,6 +1085,15 @@ export function createServer(options = {}) {
   });
 
   // POST /api/chats - 创建新会话（需口令鉴权）
+  app.post('/api/tasks/:id/chat', requireAuth, (req, res) => {
+    try {
+      const task = monitor.currentSnapshot?.tasks?.find(t => t.id === req.params.id);
+      if (!task || !monitor.findEntry(task.id)?.card) return res.status(404).json({ error: '任务不存在或卡片无效' });
+      const meta = chatStore.create(currentSettings.workDirectory, getTaskExecDetails(task).effectiveValues, task);
+      res.json({ success: true, chat: meta });
+    } catch (err) { res.status(err.status || 400).json({ error: err.message }); }
+  });
+
   app.post('/api/chats', requireAuth, (req, res) => {
     try {
       const meta = chatStore.create(currentSettings.workDirectory, req.body || {});
@@ -1089,7 +1109,11 @@ export function createServer(options = {}) {
   // PUT /api/chats/:id - 更新会话信息（需口令鉴权）
   app.put('/api/chats/:id', requireAuth, (req, res) => {
     try {
-      const updated = chatStore.updateMeta(currentSettings.workDirectory, req.params.id, req.body || {});
+      const patch = {};
+      for (const field of ['title', 'agent', 'model', 'effort', 'permission']) {
+        if (req.body?.[field] !== undefined) patch[field] = req.body[field];
+      }
+      const updated = chatStore.updateMeta(currentSettings.workDirectory, req.params.id, patch);
       res.json({
         success: true,
         chat: updated
@@ -1352,8 +1376,15 @@ export function createServer(options = {}) {
   // POST /api/tasks/:id/continue — 断点续跑失败/阻塞/中断的任务
   app.post('/api/tasks/:id/continue', async (req, res) => {
     try {
-      const instruction = typeof req.body?.instruction === 'string' ? req.body.instruction : null;
-      const snapshot = await monitor.continueTask(req.params.id, { instruction });
+      let instruction = typeof req.body?.instruction === 'string' ? req.body.instruction : null;
+      let discussionContext = false;
+      if (req.body?.chatId) {
+        // Discussion must finish before its agreed requirements can be dispatched.
+        if (chatService.isChatActive(req.body.chatId)) return res.status(409).json({ error: '请先结束当前讨论，再继续执行' });
+        instruction = taskChatContinuation(chatStore, currentSettings.workDirectory, req.params.id, req.body.chatId, instruction);
+        discussionContext = true;
+      }
+      const snapshot = await monitor.continueTask(req.params.id, { instruction, discussionContext });
       res.json(snapshot);
     } catch (err) {
       res.status(err.status || 500).json({ error: err.message });

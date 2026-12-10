@@ -952,7 +952,7 @@ export class TaskMonitor extends EventEmitter {
     return this.refresh();
   }
 
-  async continueTask(id, { instruction = null } = {}) {
+  async continueTask(id, { instruction = null, discussionContext = false } = {}) {
     await this.refresh();
     const settings = this.getSettings();
     const entry = this.findEntry(id);
@@ -967,13 +967,13 @@ export class TaskMonitor extends EventEmitter {
       err.status = 409;
       throw err;
     }
-    if (entry.state.lastStatus === 'Completed') {
-      const err = new Error('任务已完成，无需继续执行');
+    if (entry.state.lastStatus === 'Completed' && !(typeof instruction === 'string' && instruction.trim())) {
+      const err = new Error('任务已完成，请补充本次需要完善的要求');
       err.status = 400;
       throw err;
     }
     const cleanInstruction = typeof instruction === 'string' && instruction.trim()
-      ? instruction.trim().slice(0, 1000)
+      ? instruction.trim().slice(0, discussionContext ? 8192 : 1000)
       : null;
     entry.state.started = true;
     entry.state.stopped = false;

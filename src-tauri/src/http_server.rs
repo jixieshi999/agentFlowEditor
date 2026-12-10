@@ -199,10 +199,12 @@ async fn handle(app:&Arc<HttpApp>,peer:SocketAddr,route:&str,params:HashMap<Stri
         return Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")).into_response());
     }
     if route=="/api/chats/{id}/messages" && !read {
-        if stream {return Ok(chat_stream(app.clone(),root,id.to_owned(),body,settings));}
+        let chat=chat_store::get(&root,id)?;
+        let context=chat.meta["contextTaskId"].as_str().map(|task_id|task_detail(monitor,task_id).map(|detail|crate::task_chat::context(&detail))).transpose()?;
+        if stream {return Ok(chat_stream(app.clone(),root,id.to_owned(),body,settings,context));}
         let cancel=monitor.shutdown.child_token();
         let _disconnect=cancel.clone().drop_guard();
-        let mut response=app.chats.send(&root,id,&body,&settings,None,cancel).await?;
+        let mut response=app.chats.send(&root,id,&body,&settings,None,context.as_deref(),cancel).await?;
         response["snapshot"]=(*monitor.refresh()?).clone();
         return Ok(json_response(response));
     }
@@ -257,8 +259,20 @@ async fn handle(app:&Arc<HttpApp>,peer:SocketAddr,route:&str,params:HashMap<Stri
         (Method::POST,"/api/tasks/{id}/start")=>(*monitor.control(&[id.into()],Control::Start)?).clone(),
         (Method::POST,"/api/tasks/{id}/resume")=>(*monitor.control(&[id.into()],Control::Resume)?).clone(),
         (Method::POST,"/api/tasks/{id}/continue")=>{
-            let instruction=body["instruction"].as_str().map(str::to_owned);
-            (*monitor.continue_task(&id,instruction)?).clone()
+            if let Some(chat_id)=body["chatId"].as_str() {
+                if app.chats.is_active(&root,chat_id){return Err(Error::new(409,"请先结束当前讨论，再继续执行"));}
+                let instruction=crate::task_chat::continuation(&root,id,chat_id,body["instruction"].as_str().unwrap_or_default())?;
+                (*monitor.continue_task_discussion(id,instruction)?).clone()
+            }else{
+                (*monitor.continue_task(id,body["instruction"].as_str().map(str::to_owned))?).clone()
+            }
+        },
+        (Method::POST,"/api/tasks/{id}/chat")=>{
+            let core=monitor.core();
+            let card=core.card(id)?;
+            let effective=http_support::execution(&root,card,&settings)?;
+            let task=json!({"id":card.id(),"title":card.meta["title"]});
+            json!({"success":true,"chat":chat_store::for_task(&root,&task,&effective["effectiveValues"])?})
         },
         (Method::POST,"/api/tasks/{id}/stop")=>(*monitor.control(&[id.into()],Control::Stop)?).clone(),
         (Method::POST,"/api/tasks/{id}/archive")=>(*monitor.control(&[id.into()],Control::Archive(body["archived"]!=false))?).clone(),
@@ -468,7 +482,7 @@ async fn handle(app:&Arc<HttpApp>,peer:SocketAddr,route:&str,params:HashMap<Stri
     Ok(json_response(response))
 }
 
-fn chat_stream(app:Arc<HttpApp>,root:PathBuf,id:String,body:Value,settings:Value)->Response {
+fn chat_stream(app:Arc<HttpApp>,root:PathBuf,id:String,body:Value,settings:Value,context:Option<String>)->Response {
     let cancel=app.monitor.shutdown.child_token();
     let (wire,receiver)=tokio::sync::mpsc::channel::<Event>(256);
     let (chunks,mut incoming)=tokio::sync::mpsc::channel::<crate::chat_stream_parser::StreamEvent>(256);
@@ -492,7 +506,7 @@ fn chat_stream(app:Arc<HttpApp>,root:PathBuf,id:String,body:Value,settings:Value
         }
     });
     tokio::spawn(async move {
-        let event=match app.chats.send(&root,&id,&body,&settings,Some(chunks),cancel).await {
+        let event=match app.chats.send(&root,&id,&body,&settings,Some(chunks),context.as_deref(),cancel).await {
             Ok(mut result)=>{
                 if let Ok(snapshot)=app.monitor.refresh(){result["snapshot"]=(*snapshot).clone();}
                 Event::default().event("result").data(result.to_string())
@@ -665,6 +679,7 @@ const ROUTES: &[(&str, MethodFilter)] = &[
     ("/api/tasks/{id}/stop",MethodFilter::POST),
     ("/api/tasks/{id}/resume",MethodFilter::POST),
     ("/api/tasks/{id}/continue",MethodFilter::POST),
+    ("/api/tasks/{id}/chat",MethodFilter::POST),
     ("/api/tasks/{id}/archive",MethodFilter::POST),
     ("/api/tags",MethodFilter::GET),
     ("/api/tasks/{id}/tags",MethodFilter::PUT),

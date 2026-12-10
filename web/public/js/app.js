@@ -213,6 +213,7 @@ class AgentTaskBoardApp {
       }
     }
     this.render();
+    this.renderTaskChatContext?.();
   }
 
   async loadChains() {
@@ -1420,6 +1421,7 @@ class AgentTaskBoardApp {
           </div>
           <div class="card-actions">
             <button class="btn btn-sm btn-detail" data-id="${escapeHtml(t.id)}">${isEn ? 'Details' : '详情'}</button>
+            ${!isInvalid ? this.renderTaskChatButton(t, isEn) : ''}
             ${!isInvalid ? `
               ${isScheduled ? `
                 <button class="btn btn-sm btn-cancel-schedule" data-id="${escapeHtml(t.id)}" title="${isEn ? 'Cancel schedule' : '取消定时启动'}">${isEn ? 'Cancel' : '取消定时'}</button>
@@ -1474,6 +1476,7 @@ class AgentTaskBoardApp {
         <td>
           <div class="card-actions">
             <button class="btn btn-sm btn-detail" data-id="${escapeHtml(t.id)}">${isEn ? 'Details' : '详情'}</button>
+            ${!isInvalid ? this.renderTaskChatButton(t, isEn) : ''}
             ${!isInvalid ? `
               ${isScheduled ? `
                 <button class="btn btn-sm btn-cancel-schedule" data-id="${escapeHtml(t.id)}" title="${isEn ? 'Cancel schedule' : '取消定时启动'}">${isEn ? 'Cancel' : '取消定时'}</button>
@@ -2330,6 +2333,7 @@ class AgentTaskBoardApp {
         </div>
         <div class="canvas-node-title" title="${escapeHtml(t.title)}">${escapeHtml(t.title)}</div>
         <div class="canvas-node-actions">
+          ${t.status !== 'Invalid' ? this.renderTaskChatButton(t, isEn) : ''}
           <span class="form-hint canvas-node-parent-hint" style="margin: 0; font-size: 11px;" title="${escapeHtml(parentSummaryText)}">
             ${escapeHtml(parentSummaryText)}
           </span>
@@ -3649,7 +3653,112 @@ class AgentTaskBoardApp {
     }
   }
 
+  renderTaskChatButton(task, isEn = _getLanguage() === 'en') {
+    return `<button type="button" class="btn btn-sm btn-task-chat" data-id="${escapeHtml(task.id)}" title="${isEn ? 'Discuss this task before continuing execution' : '先讨论这个任务，再选择继续执行'}">${isEn ? '💬 Discuss' : '💬 补充聊天'}</button>`;
+  }
+
+  async openTaskChat(taskId) {
+    const isEn = _getLanguage() === 'en';
+    if (this._chatSending || this._taskChatOpening || this._taskChatContinuing) {
+      showToast(isEn ? 'Finish or stop the current reply first' : '请先等待当前回复结束或停止对话');
+      return;
+    }
+    this._taskChatOpening = true;
+    try {
+      const response = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/chat`, { method: 'POST' });
+      if (response.status === 401 || response.status === 403) {
+        this.showAuthModal(() => this.openTaskChat(taskId));
+        return;
+      }
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || (isEn ? 'Failed to open discussion' : '打开补充聊天失败'));
+      this.closeTaskDetail();
+      await this.switchWorkspaceTab('chat', { chatId: data.chat.id });
+    } catch (error) { showToast(error.message); }
+    finally { this._taskChatOpening = false; }
+  }
+
+  renderTaskChatContext() {
+    const banner = document.getElementById('task-chat-context');
+    const taskId = this.activeChatMeta?.contextTaskId;
+    const bound = Boolean(taskId);
+    const permission = document.getElementById('chat-param-permission');
+    if (permission) {
+      permission.disabled = bound;
+      if (bound) permission.value = 'plan';
+    }
+    const generate = document.getElementById('check-chat-gen-card');
+    if (generate) {
+      generate.disabled = bound;
+      if (bound) generate.checked = false;
+    }
+    const form = document.getElementById('task-chat-execute');
+    if (!bound && form) form.hidden = true;
+    const busy = Boolean(this._chatSending || this._taskChatContinuing);
+    const send = document.getElementById('btn-chat-send');
+    if (send && this._taskChatContinuing) send.disabled = true;
+    else if (send && !this._chatSending) send.disabled = false;
+    const confirm = document.getElementById('btn-task-chat-confirm');
+    if (confirm) confirm.disabled = busy;
+    if (!banner) return;
+    banner.hidden = !bound;
+    if (!bound) { banner.innerHTML = ''; return; }
+    const isEn = _getLanguage() === 'en';
+    const task = this.snapshot?.tasks?.find(t => t.id === taskId);
+    const canContinue = this.canContinueTask(task) || task?.status === 'Completed';
+    banner.innerHTML = `<div><strong>${escapeHtml(taskId)} · ${escapeHtml(task?.title || this.activeChatMeta.contextTaskTitle || '')}</strong><p class="form-hint">${isEn
+      ? 'Discussion only · Each message includes the latest task and feedback. Confirm follow-up requirements to continue the original task.'
+      : '当前仅讨论方案 · 每次发送都会带入最新任务单和回馈。确认补充要求后，再继续执行原卡片。'}</p></div><div class="task-chat-context-actions"><button type="button" class="btn btn-sm task-chat-view-card">${isEn ? 'View card' : '查看卡片'}</button><button type="button" class="btn btn-sm btn-primary task-chat-continue" ${busy || !canContinue ? 'disabled' : ''} title="${isEn ? 'Available after a task finishes or stops' : '任务结束或停止后可以继续执行'}">${isEn ? 'Continue execution' : '继续执行'}</button></div>`;
+    banner.querySelector('.task-chat-view-card')?.addEventListener('click', () => this.openTaskDetail(taskId));
+    banner.querySelector('.task-chat-continue')?.addEventListener('click', () => this.prepareTaskChatContinuation());
+  }
+
+  async prepareTaskChatContinuation() {
+    if (this._chatSending || this._taskChatContinuing) return;
+    const chatId = this.activeChatId;
+    const taskId = this.activeChatMeta?.contextTaskId;
+    const task = this.snapshot?.tasks?.find(t => t.id === taskId);
+    if (!taskId || !(this.canContinueTask(task) || task?.status === 'Completed')) return;
+    try {
+      const response = await fetch(`/api/chats/${encodeURIComponent(chatId)}`);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || '读取讨论失败');
+      if (this.activeChatId !== chatId || this._chatSending) return;
+      const latest = (data.messages || []).filter(m => m.role === 'assistant' && !m.content.startsWith('❌')).at(-1);
+      const input = document.getElementById('task-chat-instruction');
+      if (input) input.value = (latest?.content || '').slice(0, 1000);
+      const form = document.getElementById('task-chat-execute');
+      if (form) form.hidden = false;
+      input?.focus();
+    } catch (error) { showToast(error.message); }
+  }
+
   setupChatPanel() {
+    document.addEventListener('click', (event) => {
+      const button = event.target.closest('.btn-task-chat');
+      if (!button) return;
+      event.stopPropagation();
+      this.openTaskChat(button.dataset.id);
+    });
+    document.getElementById('btn-task-chat-cancel')?.addEventListener('click', () => {
+      document.getElementById('task-chat-execute').hidden = true;
+    });
+    document.getElementById('task-chat-execute')?.addEventListener('submit', async event => {
+      event.preventDefault();
+      const taskId = this.activeChatMeta?.contextTaskId;
+      const instruction = document.getElementById('task-chat-instruction')?.value?.trim();
+      if (!taskId || !instruction || this._chatSending || this._taskChatContinuing) return;
+      this._taskChatContinuing = true;
+      this.renderTaskChatContext();
+      try {
+        if (await this.continueTask(taskId, instruction, this.activeChatId)) {
+          document.getElementById('task-chat-execute').hidden = true;
+        }
+      } finally {
+        this._taskChatContinuing = false;
+        this.renderTaskChatContext();
+      }
+    });
     const newBtn = document.getElementById('btn-chat-new');
     const histBtn = document.getElementById('btn-chat-history');
     const sendBtn = document.getElementById('btn-chat-send');
@@ -3876,6 +3985,7 @@ class AgentTaskBoardApp {
     this._chatLoadSeq = (this._chatLoadSeq || 0) + 1;
     this.activeChatId = null;
     this.activeChatMeta = null;
+    this.renderTaskChatContext();
 
     const titleEl = document.getElementById('chat-current-title');
     const metaEl = document.getElementById('chat-meta-info');
@@ -3926,6 +4036,9 @@ class AgentTaskBoardApp {
       if (loadSeq !== this._chatLoadSeq) return;
       this.activeChatId = data.meta.id;
       this.activeChatMeta = data.meta;
+      const followup = document.getElementById('task-chat-execute');
+      if (followup) followup.hidden = true;
+      this.renderTaskChatContext();
 
       const titleEl = document.getElementById('chat-current-title');
       const metaEl = document.getElementById('chat-meta-info');
@@ -3951,6 +4064,7 @@ class AgentTaskBoardApp {
       const modelSelect = document.getElementById('chat-param-model');
       if (modelSelect && data.meta.model) modelSelect.value = data.meta.model;
       this.syncChatEffortSelect();
+      this.renderTaskChatContext();
     } catch {
       if (loadSeq === this._chatLoadSeq) {
         showToast(isEn ? 'Failed to load session' : '加载会话失败');
@@ -4050,7 +4164,9 @@ class AgentTaskBoardApp {
     if (!container) return;
 
     if (messages.length === 0) {
-      this.resetNewChat();
+      container.innerHTML = `<div id="chat-welcome-box" class="empty-state"><div class="empty-title">${this.activeChatMeta?.contextTaskId
+        ? (_getLanguage() === 'en' ? 'What needs to improve in this task?' : '这个任务哪里需要改进？') : _t('chat.welcomeTitle')}</div><p class="form-hint">${this.activeChatMeta?.contextTaskId
+        ? (_getLanguage() === 'en' ? 'Discuss the result or blocker first. Execution starts only after you confirm the follow-up requirements.' : '可以直接讨论结果、卡点和解决方案。确认补充要求后，再选择继续执行。') : _t('chat.welcomeHint')}</p></div>`;
       return;
     }
 
@@ -4221,7 +4337,7 @@ class AgentTaskBoardApp {
   }
 
   async sendChatMessage(pending = null) {
-    if (this._chatSending) return;
+    if (this._chatSending || this._taskChatContinuing) return;
     const isEn = (typeof _getLanguage === 'function' && _getLanguage() === 'en') || (typeof getLanguage === 'function' && getLanguage() === 'en');
     const tr = (k, fallback) => (typeof _t === 'function' ? _t(k) : fallback);
     const inputContent = document.getElementById('input-chat-content');
@@ -4235,6 +4351,10 @@ class AgentTaskBoardApp {
       generateCard: document.getElementById('check-chat-gen-card')?.checked === true,
       chatId: this.activeChatId
     };
+    if (this.activeChatMeta?.contextTaskId) {
+      request.permission = 'plan';
+      request.generateCard = false;
+    }
     if (!request.content) return;
 
     if (!explicitPending && inputContent) {
@@ -4285,6 +4405,7 @@ class AgentTaskBoardApp {
       if (container) container.scrollTop = container.scrollHeight;
     };
     this._chatSending = true;
+    this.renderTaskChatContext?.();
     this.updateWorkspaceTabStatus?.();
     if (sendBtn) sendBtn.disabled = true;
     const controller = new AbortController();
@@ -4669,6 +4790,7 @@ class AgentTaskBoardApp {
       if (timer) clearTimeout(timer);
       if (typeof this._dismissActiveCliConfirm === 'function') this._dismissActiveCliConfirm();
       this._chatSending = false;
+      this.renderTaskChatContext?.();
       this.updateWorkspaceTabStatus?.();
       if (this.chatRequestController === controller) this.chatRequestController = null;
       if (statusInd) statusInd.textContent = tr('chat.statusReady', isEn ? 'Ready' : '就绪');
@@ -4970,6 +5092,7 @@ class AgentTaskBoardApp {
         ${this.canContinueTask(t) ? `<div class="drawer-continue-bar">
           ${this.renderContinueActionsHtml(t, isEn)}
         </div>` : ''}
+        ${t.status !== 'Invalid' ? `<div class="drawer-continue-bar">${this.renderTaskChatButton(t, isEn)}</div>` : ''}
 
         ${t.execution ? `<div class="task-chain-box">
           <strong>${escapeHtml(t.execution.label)}</strong> · ${isEn ? `Attempt ${t.execution.attempt || 0}` : `第 ${t.execution.attempt || 0} 次尝试`}<br>
@@ -5735,17 +5858,18 @@ class AgentTaskBoardApp {
     await this.continueTask(id, instruction);
   }
 
-  async continueTask(id, instruction = null) {
+  async continueTask(id, instruction = null, chatId = null) {
     try {
       const res = await fetch(`/api/tasks/${encodeURIComponent(id)}/continue`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ instruction: instruction || null })
+        body: JSON.stringify({ instruction: instruction || null, ...(chatId ? { chatId } : {}) })
       });
       if (res.ok) {
         const snapshot = await res.json();
         this.handleSnapshot(snapshot);
         showToast(_getLanguage() === 'en' ? 'Task continued' : '已继续执行该任务');
+        return true;
       } else {
         const data = await res.json().catch(() => ({}));
         showToast(data.error || (_getLanguage() === 'en' ? 'Failed to continue' : '继续执行失败'));
@@ -5753,6 +5877,7 @@ class AgentTaskBoardApp {
     } catch {
       showToast(_getLanguage() === 'en' ? 'Operation failed' : '操作失败');
     }
+    return false;
   }
 
   async resumeTask(id) {

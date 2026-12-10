@@ -179,6 +179,14 @@ impl Monitor {
     /// Node 端 `POST /api/tasks/:id/continue` 的 Rust 对应实现。
     /// 不改 Control 枚举：continue 是 Monitor 的独立方法，避免影响 control() 的 17 个匹配点。
     pub fn continue_task(self:&Arc<Self>,id:&str,instruction:Option<String>)->Result<Arc<Value>> {
+        self.continue_task_with_limit(id,instruction,1000)
+    }
+
+    pub fn continue_task_discussion(self:&Arc<Self>,id:&str,instruction:String)->Result<Arc<Value>> {
+        self.continue_task_with_limit(id,Some(instruction),8192)
+    }
+
+    fn continue_task_with_limit(self:&Arc<Self>,id:&str,instruction:Option<String>,limit:usize)->Result<Arc<Value>> {
         self.refresh()?;
         let root=self.core().root();
         let (card_id,mut state,fingerprint,settings)={
@@ -190,9 +198,9 @@ impl Monitor {
         let runs=task_runs::load(&root)?;
         let prior=task_runs::latest(&runs,&card_id);
         if prior.is_some_and(task_runs::active) { return Err(Error::new(409,"任务正在执行或排队中")); }
-        if state["lastStatus"]=="Completed" { return Err(Error::invalid("任务已完成，无需继续执行")); }
-        let clean=instruction.unwrap_or_default().chars().filter(|c|!c.is_control()).collect::<String>();
-        let clean=clean.trim().chars().take(1000).collect::<String>();
+        let clean=instruction.unwrap_or_default().chars().filter(|c|!c.is_control() || matches!(c,'\n'|'\r'|'\t')).collect::<String>();
+        let clean=clean.trim().chars().take(limit).collect::<String>();
+        if state["lastStatus"]=="Completed" && clean.is_empty() { return Err(Error::invalid("任务已完成，请补充本次需要完善的要求")); }
         arm(&mut state); // arm 内部会调用 reset_state，清掉上一轮的终态
         state["continueRequested"]=json!(true);
         state["continueInstruction"]=if clean.is_empty(){Value::Null}else{json!(clean)};

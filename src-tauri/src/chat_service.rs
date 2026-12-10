@@ -74,7 +74,7 @@ impl ChatService {
     pub fn is_active(&self,root:&Path,id:&str)->bool {
         self.active.lock().unwrap_or_else(|p|p.into_inner()).contains_key(&(root.to_path_buf(),id.to_owned()))
     }
-    pub async fn send(&self,root:&Path,id:&str,body:&Value,settings:&Value,stream:Option<Sender<StreamEvent>>,cancel:CancellationToken)->Result<Value> {
+    pub async fn send(&self,root:&Path,id:&str,body:&Value,settings:&Value,stream:Option<Sender<StreamEvent>>,task_context:Option<&str>,cancel:CancellationToken)->Result<Value> {
         let key=(root.to_path_buf(),id.to_owned());
         {
             let mut active=self.active.lock().unwrap_or_else(|p|p.into_inner());
@@ -98,6 +98,15 @@ impl ChatService {
                 val.clone()
             };
         }
+        let discussion=chat.meta["contextTaskId"].is_string();
+        if discussion {
+            if agent_params::capabilities(agent)["permission"]["plan"]["mapped"]!=true {
+                return Err(Error::invalid("该 Agent 暂不支持只读讨论，请选择 Codex、Antigravity 或 Gemini"));
+            }
+            if task_context.is_none(){return Err(Error::invalid("关联任务不存在或不可访问"));}
+            if body["generateCard"]==true{return Err(Error::invalid("卡片补充讨论不能生成新卡片"));}
+            effective["permission"]=json!("plan");
+        }
         if effective["permission"]=="auto" && body["riskConfirmed"]!=true && settings["allowAutoApprovalDefault"]!=true {
             return Err(Error::invalid("自动批准需要风险确认"));
         }
@@ -109,7 +118,8 @@ impl ChatService {
         let user=chat_store::message(root,id,"user",content,None)?;
         if chat.meta["title"]=="新对话" { effective["title"]=json!(content.chars().take(30).collect::<String>()); }
         chat_store::update(root,id,&effective)?;
-        let fallback=history(&chat.messages,content);
+        let current=if let Some(context)=task_context {format!("{context}\n\n[当前用户提问]\n{content}")}else{content.to_owned()};
+        let fallback=history(&chat.messages,&current);
         let mut proxy=settings_store::proxy_env(settings);
         proxy.insert("GEMINI_CLI_TRUST_WORKSPACE".into(),"true".into());
         let timeout_secs = settings["chatTimeoutSeconds"].as_u64().unwrap_or(600).clamp(30,3600);
@@ -118,7 +128,7 @@ impl ChatService {
 
         let result_tuple: Result<(String, Option<String>, Option<Value>)> = loop {
             if agent == "codex" && stream.is_some() {
-                let prompt = if session.is_some() { content } else { &fallback };
+                let prompt = if session.is_some() { &current } else { &fallback };
                 let app_res = codex_app_server::run(
                     command.clone(),
                     agents::whitelist(settings),
@@ -158,7 +168,7 @@ impl ChatService {
                 }
             }
 
-            let mut args = agent_params::args(agent, &effective, if session.is_some() { content } else { &fallback }, session.as_deref(), true)?;
+            let mut args = agent_params::args(agent, &effective, if session.is_some() { &current } else { &fallback }, session.as_deref(), true)?;
             if agent == "antigravity" && stream.is_some() {
                 splice_agy_stream_flag(&mut args);
             }
@@ -368,6 +378,7 @@ fn decode_reply(agent: &str, stdout: &str, stderr: &str) -> (String, Option<Stri
 
 pub(crate) fn create_card(root:&Path,id:&str,body:&Value,settings:&Value)->Result<Value> {
     let chat=chat_store::get(root,id)?;
+    if chat.meta["contextTaskId"].is_string(){return Err(Error::invalid("卡片补充讨论不能生成新卡片"));}
     let content=body["content"].as_str().map(str::trim).filter(|s|!s.is_empty())
         .ok_or_else(||Error::invalid("任务内容不能为空"))?;
     let title=content.chars().take(40).map(|c|if c.is_control(){' '}else{c}).collect::<String>();

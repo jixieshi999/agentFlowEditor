@@ -38,7 +38,7 @@ export function buildContinuePrompt({
   const fDoc = feedbackDocRel ? feedbackDocRel.replace(/\\/g, '/') : `tasks/${taskId}-feedback.md`;
   const ctx = resumeContextFile ? resumeContextFile.replace(/\\/g, '/') : '';
   const cleanNote = typeof instruction === 'string'
-    ? instruction.replace(/[\r\n\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 500)
+    ? instruction.replace(/[\r\n\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 8192)
     : '';
   const extraNote = cleanNote ? `。补充纠偏要求：${cleanNote}` : '';
   const handoff = inputFile ? `（输入参数文件：${inputFile}）` : '';

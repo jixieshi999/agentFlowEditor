@@ -46,6 +46,7 @@ export class ChatService {
     this.appServerRunner = options.appServerRunner || runCodexAppServer;
     this.agentService = options.agentService;
     this.settingsStore = options.settingsStore;
+    this.taskContextProvider = options.taskContextProvider;
     this.activeRuns = new Map(); // chatId -> { abortController, startTime, pendingConfirms }
   }
 
@@ -170,7 +171,16 @@ export class ChatService {
       let effort = (overrideEffort === undefined ? chat.meta.effort : overrideEffort) || null;
       if (agentId === 'codex' && !supportsCodexModelEffort(model, effort)) effort = null;
       const settings = this.settingsStore ? this.settingsStore.load() : {};
-      const permission = overridePermission || chat.meta.permission || settings?.agentDefaults?.[agentId]?.permission || null;
+      const isTaskDiscussion = Boolean(chat.meta.contextTaskId);
+      const permission = isTaskDiscussion ? 'plan' : overridePermission || chat.meta.permission || settings?.agentDefaults?.[agentId]?.permission || null;
+      if (isTaskDiscussion && getAgentParamMapping(agentId)?.permission?.plan?.mapped !== true) {
+        throw new Error('该 Agent 暂不支持只读讨论，请选择 Codex、Antigravity 或 Gemini');
+      }
+      if (isTaskDiscussion && generateCard) throw new Error('卡片补充讨论不能生成新卡片，请讨论后选择继续执行');
+      const taskContext = isTaskDiscussion
+        ? await this.taskContextProvider?.(workDirectory, chat.meta.contextTaskId) : '';
+      if (isTaskDiscussion && !taskContext) throw new Error('关联任务不存在或不可访问');
+      const currentPrompt = taskContext ? `${taskContext}\n\n[当前用户提问]\n${cleanContent}` : cleanContent;
 
       if (permission === 'auto' && !riskConfirmed && settings?.allowAutoApprovalDefault !== true) {
         const err = new Error('自动批准需要风险确认');
@@ -188,7 +198,7 @@ export class ChatService {
         agent: agentId,
         model,
         effort,
-        permission: overridePermission || chat.meta.permission || null,
+        permission: isTaskDiscussion ? 'plan' : overridePermission || chat.meta.permission || null,
         title: chat.meta.title === '新对话' ? cleanContent.slice(0, 30) : chat.meta.title
       });
 
@@ -207,12 +217,12 @@ export class ChatService {
             .map(m => `${m.role === 'user' ? '用户' : '助手'}: ${m.content}`)
             .join('\n');
           return systemPrompt
-            ? `[任务看板统一协作规范]\n${systemPrompt}\n\n[对话历史上下文]\n${historyText}\n\n[当前用户最新提问]\n${cleanContent}`
-            : `[对话历史上下文]\n${historyText}\n\n[当前用户最新提问]\n${cleanContent}`;
+            ? `[任务看板统一协作规范]\n${systemPrompt}\n\n[对话历史上下文]\n${historyText}\n\n${currentPrompt}`
+            : `[对话历史上下文]\n${historyText}\n\n${currentPrompt}`;
         }
         return systemPrompt
-          ? `[任务看板统一协作规范]\n${systemPrompt}\n\n[当前用户提问]\n${cleanContent}`
-          : cleanContent;
+          ? `[任务看板统一协作规范]\n${systemPrompt}\n\n[当前用户提问]\n${currentPrompt}`
+          : currentPrompt;
       };
 
       const supportsNativeResume = ['antigravity', 'agy', 'gemini', 'codex'].includes(agentId.toLowerCase());
@@ -280,7 +290,7 @@ export class ChatService {
           throw new Error('本次对话已停止');
         }
 
-        const promptToSend = activeSessionId ? cleanContent : buildFallbackPrompt();
+        const promptToSend = activeSessionId ? currentPrompt : buildFallbackPrompt();
         const lowerAgent = agentId.toLowerCase();
         const built = buildCommand(agentConfig, {
           model: effectiveModel,
@@ -312,7 +322,7 @@ export class ChatService {
             timeoutMs,
             signal: abortController.signal,
             onChunk,
-            onConfirm: onConfirm ? requestUserConfirm : null
+            onConfirm: !isTaskDiscussion && onConfirm ? requestUserConfirm : null
           });
 
           if (appRes?.staleSession && !isRetry) {
@@ -547,6 +557,7 @@ export class ChatService {
    * 从对话中生成任务卡片、任务单与回馈骨架文件
    */
   createCardFromChat(workDirectory, chatId, promptContent, execSettings = {}) {
+    if (this.chatStore.get(workDirectory, chatId)?.meta.contextTaskId) throw new Error('卡片补充讨论不能生成新卡片');
     if (typeof promptContent !== 'string' || !promptContent.trim()) throw new Error('任务内容不能为空');
     if (!this.chatStore.get(workDirectory, chatId)) throw new Error('未找到指定对话会话');
     promptContent = promptContent.trim();

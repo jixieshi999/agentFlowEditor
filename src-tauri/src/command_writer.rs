@@ -57,7 +57,7 @@ pub(crate) fn continue_prompt(
         .unwrap_or("")
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
-        .take(500)
+        .take(8192)
         .collect::<String>()
         .trim()
         .to_owned();

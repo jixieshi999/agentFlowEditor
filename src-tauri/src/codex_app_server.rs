@@ -423,6 +423,11 @@ pub(crate) async fn run(
                             let rpc_id = val["id"].clone();
                             let method = val["method"].as_str().unwrap_or("").to_owned();
                             let params = val["params"].clone();
+                            if permission.as_deref() == Some("plan") {
+                                let result = format_confirm_result(&method, &params, &json!({"decision": "decline"}));
+                                write_rpc_line(&mut stdin, &json!({"jsonrpc": "2.0", "id": rpc_id, "result": result}))?;
+                                continue;
+                            }
                             let (confirm_id, rx) = register_confirm(&confirms, &root, &chat_id);
                             let Some(payload) = build_confirm_payload(&confirm_id, &method, &params) else {
                                 write_rpc_line(&mut stdin, &json!({

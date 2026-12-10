@@ -52,6 +52,8 @@ export class ChatStore {
                 model: meta.model || null,
                 effort: meta.effort || null,
                 permission: meta.permission || null,
+                contextTaskId: meta.contextTaskId || null,
+                contextTaskTitle: meta.contextTaskTitle || null,
                 createdAt: meta.createdAt,
                 updatedAt: meta.updatedAt || meta.createdAt,
                 cliSessionId: meta.cliSessionId || null,
@@ -98,13 +100,19 @@ export class ChatStore {
     return { meta, messages };
   }
 
-  create(workDirectory, { agent = 'antigravity', model = null, effort = null, permission = null, title = null } = {}) {
+  create(workDirectory, { agent = 'antigravity', model = null, effort = null, permission = null, title = null } = {}, task = null) {
     const dir = this.getChatsDir(workDirectory);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
 
-    const chatId = `chat-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+    const workspace = path.resolve(workDirectory);
+    const chatId = task ? `task-chat-${crypto.createHash('sha256').update(`${process.platform === 'win32' ? workspace.toLowerCase() : workspace}\n${task.id}`).digest('hex')}`
+      : `chat-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+    if (task) {
+      const existing = this.get(workDirectory, chatId);
+      if (existing) return existing.meta;
+    }
     const nowIso = new Date().toISOString();
 
     const meta = {
@@ -120,9 +128,15 @@ export class ChatStore {
       cliSessionId: null,
       cardIds: []
     };
+    if (task) {
+      meta.contextTaskId = task.id;
+      meta.contextTaskTitle = task.title;
+      meta.permission = 'plan';
+      meta.title = `💬 ${task.title}`;
+    }
 
     const filePath = path.join(dir, `${chatId}.jsonl`);
-    fs.writeFileSync(filePath, JSON.stringify(meta) + '\n', 'utf8');
+    fs.writeFileSync(filePath, JSON.stringify(meta) + '\n', { encoding: 'utf8', flag: 'wx' });
 
     return meta;
   }
@@ -147,11 +161,12 @@ export class ChatStore {
       meta.effort = updates.effort;
     }
     if (updates.permission !== undefined) {
-      meta.permission = updates.permission;
+      meta.permission = meta.contextTaskId ? 'plan' : updates.permission;
     }
     if (updates.cliSessionId !== undefined) {
       meta.cliSessionId = updates.cliSessionId;
     }
+    if (updates.cliSessionAgent !== undefined) meta.cliSessionAgent = updates.cliSessionAgent;
     if (Array.isArray(updates.cardIds)) {
       meta.cardIds = Array.from(new Set([...meta.cardIds, ...updates.cardIds]));
     }

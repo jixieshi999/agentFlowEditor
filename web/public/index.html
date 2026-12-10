@@ -354,6 +354,16 @@
                 </div>
               </nav>
               <section id="chat-main" class="chat-main" role="tabpanel" aria-label="当前对话">
+                <div id="task-chat-context" class="task-chat-context" hidden></div>
+                <form id="task-chat-execute" class="task-chat-execute" hidden>
+                  <label for="task-chat-instruction" class="form-label" data-i18n="chat.followupInstruction">确认交给原卡片执行的补充要求</label>
+                  <textarea id="task-chat-instruction" class="form-input" rows="4" maxlength="1000" required></textarea>
+                  <p class="form-hint" data-i18n="chat.followupHint">请检查并修改要求。确认后将携带最近讨论记录，继续执行原任务。</p>
+                  <div class="task-chat-execute-actions">
+                    <button type="button" id="btn-task-chat-cancel" class="btn btn-sm" data-i18n="chat.followupCancel">取消</button>
+                    <button type="submit" id="btn-task-chat-confirm" class="btn btn-sm btn-primary" data-i18n="chat.followupConfirm">确认并继续执行</button>
+                  </div>
+                </form>
                 <!-- Chat Messages Stream -->
                 <div id="chat-messages-container" class="chat-messages-container" style="flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px;">
                   <div id="chat-welcome-box" style="text-align: center; padding: 40px 16px; color: var(--text-muted);">

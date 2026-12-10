@@ -20,6 +20,7 @@ mod settings_store;
 mod state_files;
 mod tag_store;
 mod task_contract_store;
+mod task_chat;
 mod task_evaluator;
 mod task_exec_store;
 mod task_graph;
