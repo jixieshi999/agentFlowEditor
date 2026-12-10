@@ -1,14 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { pickDirectoryDialog } from '../lib/folder-picker.js';
 import { createServer } from '../server.js';
 import { SettingsStore } from '../lib/settings-store.js';
 
-const root = path.resolve(import.meta.dirname, '../../.verification/entry-fixes/cases');
-fs.mkdirSync(root, { recursive: true });
+const root = fs.mkdtempSync(path.join(os.tmpdir(), `afe-entry-flows-${process.pid}-`));
 
 test('Windows picker preserves Chinese paths and distinguishes cancellation from broken startup', async () => {
   const invoke = (error, stdout) => pickDirectoryDialog({ platform: 'win32', execFileFn: (_command, _args, options, callback) => {
@@ -56,7 +56,7 @@ test('card creation succeeds without a Codex response, stays manual, and survive
     pickDirectoryFn: async () => ({ success: true, path: dir, name: path.basename(dir) })
   });
   await app.startPromise;
-  t.after(async () => { await app.close(); fs.rmSync(dir, { force: true, recursive: true }); });
+  t.after(async () => { await app.close(); try { fs.rmSync(dir, { force: true, recursive: true, maxRetries: 10, retryDelay: 50 }); } catch {} });
   const base = `http://127.0.0.1:${app.server.address().port}`;
   const headers = { 'Content-Type': 'application/json', 'x-access-token': 'entry-fixture' };
   const created = await fetch(`${base}/api/chats`, { method: 'POST', headers, body: JSON.stringify({ agent: 'codex' }) }).then(res => res.json());
@@ -88,7 +88,7 @@ test('directory browser requires authentication and lists only folders with usab
   new SettingsStore(path.join(dataDir, 'settings.json')).save({ workDirectory: dir, accessPassword: 'folder-fixture' });
   const app = createServer({ port: 0, workDir: dir, dataDir });
   await app.startPromise;
-  t.after(async () => { await app.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { await app.close(); try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {} });
   const endpoint = `http://127.0.0.1:${app.server.address().port}/api/directories/folders`;
   assert.equal((await fetch(endpoint)).status, 401);
   const headers = { 'x-access-token': 'folder-fixture' };

@@ -2911,6 +2911,30 @@ html, body {
   background: var(--status-scheduled-bg);
 }
 
+.btn-continue {
+  color: var(--primary);
+  border-color: var(--primary);
+  background: transparent;
+}
+.btn-continue:hover {
+  background: var(--primary-subtle);
+}
+
+.btn-restart {
+  color: var(--text-secondary);
+  border-color: var(--border-subtle);
+  background: transparent;
+}
+.btn-restart:hover {
+  background: var(--bg-muted);
+}
+
+.drawer-continue-bar {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
 /* Cool Segmented Neon/Aurora Feedback Progress Bar */
 @keyframes cool-progress-shimmer {
   0% { transform: translateX(-100%) skewX(-18deg); }

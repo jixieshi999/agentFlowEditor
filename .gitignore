@@ -13,6 +13,9 @@ imgs/
 docs/*.md
 !docs/桌面端云端打包说明.md
 
+# Local agent workspace data
+.workbuddy-ai/
+
 # Environment and secrets
 .env
 .env.*

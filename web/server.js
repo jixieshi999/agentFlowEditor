@@ -1349,6 +1349,17 @@ export function createServer(options = {}) {
     }
   });
 
+  // POST /api/tasks/:id/continue — 断点续跑失败/阻塞/中断的任务
+  app.post('/api/tasks/:id/continue', async (req, res) => {
+    try {
+      const instruction = typeof req.body?.instruction === 'string' ? req.body.instruction : null;
+      const snapshot = await monitor.continueTask(req.params.id, { instruction });
+      res.json(snapshot);
+    } catch (err) {
+      res.status(err.status || 500).json({ error: err.message });
+    }
+  });
+
   // POST /api/tasks/:id/archive
   app.post('/api/tasks/:id/archive', async (req, res) => {
     try {

@@ -2,8 +2,8 @@ use std::{fs, io::{Read, Seek, SeekFrom}, path::{Path,PathBuf}};
 use chrono::{DateTime, Utc};
 use serde_json::{json,Value};
 use sha2::{Digest,Sha256};
-use crate::{card_parser::Card,feedback_parser::{self,Feedback,Fence},process_tree,safe_exec,state_files::{self as files,array,id,text,Error,Result},
-    task_evaluator::{self,Observation}};
+use crate::{card_parser::Card,chat_stream_parser,feedback_parser::{self,Feedback,Fence},process_tree,safe_exec,
+    state_files::{self as files,array,id,text,Error,Result},task_evaluator::{self,Observation}};
 
 const ACTIVE: &[&str]=&["Queued","Starting","Running","RetryWaiting","AwaitingCompletion"];
 const TAIL: u64=1024*1024;
@@ -59,7 +59,9 @@ pub(crate) fn new(root:&Path,card:&Card,state:&Value,prior:Option<&Value>,settin
     json!({"runId":uuid::Uuid::new_v4(),"requestId":state["executionRequestId"],"taskId":card.id(),"workDirectory":root,
         "fingerprint":fingerprint,"status":"Queued","createdAt":time,"queuedAt":time,"startedAt":null,"finishedAt":null,
         "attempt":0,"attempts":[],"pid":null,"maxRetries":max_retries,"retryDelaySeconds":retry_delay,"retryAt":null,
-        "error":null,"exitCode":null,"previousRunId":prior.map(|r| &r["runId"]),"engine":"native-rust"})
+        "error":null,"exitCode":null,"previousRunId":prior.map(|r| &r["runId"]),"engine":"native-rust",
+        "continueRequested":false,"continueInstruction":Value::Null,"continueFromRunId":prior.map(|r| &r["runId"]),
+        "cliSessionId":Value::Null,"cliSessionAgent":card.value("source"),"resumeMode":Value::Null})
 }
 
 pub(crate) fn begin(run:&mut Value,card:&Card,root:&Path,inputs:&Value,paths:&Value)->Result<PathBuf> {
@@ -79,7 +81,11 @@ pub(crate) fn begin(run:&mut Value,card:&Card,root:&Path,inputs:&Value,paths:&Va
     run["outputBaseline"]=output_baseline(card);
     run["error"]=Value::Null;
     if !run["attempts"].is_array() { run["attempts"]=json!([]); }
-    run["attempts"].as_array_mut().unwrap().push(json!({"attempt":attempt,"startedAt":now,"pid":null}));
+    let mut attempt_record=json!({"attempt":attempt,"startedAt":now,"pid":null,
+        "continueRequested":run["continueRequested"].clone(),
+        "continueInstruction":run["continueInstruction"].clone(),
+        "resumeMode":run["resumeMode"].clone()});
+    run["attempts"].as_array_mut().unwrap().push(attempt_record);
     persist(root,run)?;
     Ok(path)
 }
@@ -93,10 +99,16 @@ pub(crate) fn finish(run:&mut Value,status:&str,error:Option<&str>) {
 pub(crate) fn process_result(run:&mut Value,result:Result<safe_exec::Output>,cancelled:bool) {
     let at=files::now();
     let code=result.as_ref().ok().and_then(|out|out.code);
+    let output=result.as_ref().ok();
+    let stderr=output.map(|out|out.stderr.as_str()).unwrap_or_default();
+    let auth_error=chat_stream_parser::detect_agent_auth_error(stderr);
     let error_type=if cancelled || result.as_ref().is_ok_and(|out|out.cancelled) {Some("Cancelled")}
         else if result.as_ref().is_ok_and(|out|out.timed_out) {Some("TimedOut")}
         else if result.is_err() {Some("LaunchFailed")}
-        else if code!=Some(0) {Some("ExitFailure")} else {None};
+        else if code!=Some(0) {Some("ExitFailure")}
+        // CLI 未登录时也返回 0，不能把它当成「进程正常退出，等待完成标记」。
+        else if auth_error.is_some() {Some("AuthRequired")}
+        else {None};
     if let Some(attempt)=run["attempts"].as_array_mut().and_then(|attempts|attempts.last_mut()) {
         attempt["finishedAt"]=json!(at);
         attempt["exitCode"]=json!(code);
@@ -104,9 +116,41 @@ pub(crate) fn process_result(run:&mut Value,result:Result<safe_exec::Output>,can
         attempt["truncated"]=json!(result.as_ref().is_ok_and(|out|out.truncated));
     }
     run["exitCode"]=json!(code);
+
+    // Rust 端原本把 stdout/stderr 直接丢掉，续跑没有现场可看。落盘 + 提取会话 ID。
+    if let Some(out)=output {
+        let root_path=text(run,"workDirectory");
+        let agent=text(run,"cliSessionAgent");
+        if !agent.is_empty() {
+            if let Some(session)=chat_stream_parser::extract_session_id(&agent,&out.stdout,&out.stderr) {
+                run["cliSessionId"]=json!(session.clone());
+                if let Some(attempt)=run["attempts"].as_array_mut().and_then(|a|a.last_mut()) {
+                    attempt["cliSessionId"]=json!(session);
+                }
+            }
+        }
+        if !root_path.is_empty() {
+            let run_id=text(run,"runId");
+            let attempt_no=run["attempt"].as_u64().unwrap_or(0);
+            for (name,content) in [("stdout",out.stdout.as_str()),("stderr",out.stderr.as_str())] {
+                let relative=format!("runs/{run_id}.attempt-{attempt_no}.{name}.log");
+                if let Ok(path)=files::state_path(Path::new(&root_path),&relative) {
+                    if files::write_text(&path,content,false).is_ok() {
+                        let key=format!("{name}File");
+                        if let Some(attempt)=run["attempts"].as_array_mut().and_then(|a|a.last_mut()) {
+                            attempt[key.as_str()]=json!(path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     match error_type {
         None=>{ run["status"]=json!("AwaitingCompletion"); run["processExitedAt"]=json!(at); }
         Some("Cancelled")=>finish(run,"Cancelled",Some("任务已取消")),
+        // 认证失败重试没有意义，直接终态并给出可操作的下一步。
+        Some("AuthRequired")=>finish(run,"Failed",Some("CLI 未登录或登录已失效，请先在终端完成登录再点「继续跑」")),
         Some(kind)=>{
             let reason=match kind {
                 "TimedOut"=>"任务进程执行超时".to_owned(),
@@ -295,5 +339,29 @@ mod tests {
         assert_eq!(run["attempts"][0]["errorType"],"LaunchFailed");
         process_result(&mut run,Ok(safe_exec::Output {code:Some(0),stdout:String::new(),stderr:String::new(),timed_out:false,cancelled:false,truncated:false}),false);
         assert_eq!(run["status"],"AwaitingCompletion");
+    }
+
+    #[test]
+    fn zero_exit_with_auth_error_fails_instead_of_awaiting_marker() {
+        let mut run=json!({"status":"Running","attempt":1,"maxRetries":2,"attempts":[{}]});
+        process_result(&mut run,Ok(safe_exec::Output {
+            code:Some(0),stdout:String::new(),
+            stderr:"Authentication required. Please use /login command to sign in".into(),
+            timed_out:false,cancelled:false,truncated:false
+        }),false);
+        assert_eq!(run["status"],"Failed","未登录不能以退出码 0 冒充正常结束");
+        assert_eq!(run["attempts"][0]["errorType"],"AuthRequired");
+        assert!(run["retryAt"].is_null(),"认证失败不应重试");
+    }
+
+    #[test]
+    fn normal_zero_exit_still_awaits_marker() {
+        let mut run=json!({"status":"Running","attempt":1,"maxRetries":2,"attempts":[{}]});
+        process_result(&mut run,Ok(safe_exec::Output {
+            code:Some(0),stdout:"done".into(),stderr:String::new(),
+            timed_out:false,cancelled:false,truncated:false
+        }),false);
+        assert_eq!(run["status"],"AwaitingCompletion");
+        assert!(run["attempts"][0]["errorType"].is_null());
     }
 }

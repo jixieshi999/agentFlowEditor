@@ -17,6 +17,94 @@ export function buildTaskPrompt({ taskId, taskDocRel, feedbackDocRel, doneMarker
 }
 
 /**
+ * 构造任务续跑（Continue）时的精简提示词，保持单行无控制字符以便安全传参
+ */
+export function buildContinuePrompt({
+  taskId,
+  taskDocRel,
+  feedbackDocRel,
+  doneMarker,
+  inputFile,
+  outputDoc,
+  parameterVersion,
+  outputSchema,
+  runId,
+  resumeContextFile,
+  resumeMode = 'context',
+  instruction = null
+}) {
+  const marker = doneMarker || `DONE-${taskId}`;
+  const tDoc = taskDocRel ? taskDocRel.replace(/\\/g, '/') : `tasks/${taskId}-task.md`;
+  const fDoc = feedbackDocRel ? feedbackDocRel.replace(/\\/g, '/') : `tasks/${taskId}-feedback.md`;
+  const ctx = resumeContextFile ? resumeContextFile.replace(/\\/g, '/') : '';
+  const cleanNote = typeof instruction === 'string'
+    ? instruction.replace(/[\r\n\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 500)
+    : '';
+  const extraNote = cleanNote ? `。补充纠偏要求：${cleanNote}` : '';
+  const handoff = inputFile ? `（输入参数文件：${inputFile}）` : '';
+  const envelope = { schema: 1, taskId, ...(runId ? { runId } : {}), ...(parameterVersion ? { version: parameterVersion } : {}), parameters: {} };
+  const output = outputDoc ? `。完成后将固定参数写入 ${outputDoc}，使用 ${JSON.stringify(envelope)} 格式${outputSchema ? `，parameters 必须符合 ${JSON.stringify(outputSchema)}` : ''}，再写入本次完成标记` : '';
+  if (resumeMode === 'native') {
+    return `请继续执行未完成的任务 ${taskId}（保留当前会话上下文与工作区已有改动${ctx ? `，可查阅断点上下文 ${ctx} 中的最新进度与失败现场` : ''}，不要重复已完成步骤）。任务单：${tDoc}，回馈追加写入 ${fDoc}，全部通过后输出 ${marker}${extraNote}${handoff}${output}`;
+  }
+  return `上一轮任务 ${taskId} 未完成或执行失败，请从断点继续执行：先读取断点上下文文档 ${ctx || fDoc} 并检查当前工作区改动，接着未完成阶段继续推进（切勿从头覆盖已完成阶段与进度）。任务单：${tDoc}，回馈追加写入 ${fDoc}，全部通过后输出 ${marker}${extraNote}${handoff}${output}`;
+}
+
+/**
+ * 生成写入 .state/runs/*.resume-context.md 的断点上下文文档
+ */
+export function buildResumeContextMarkdown({
+  taskId,
+  title,
+  taskDocRel,
+  feedbackDocRel,
+  doneMarker,
+  outputDoc,
+  resumeMode,
+  priorError,
+  priorExitCode,
+  completedStages = 0,
+  totalStages = null,
+  progressLines = [],
+  logTail = '',
+  instruction = null
+}) {
+  const stageSummary = totalStages ? `${completedStages}/${totalStages}` : `${completedStages}`;
+  const progressBlock = Array.isArray(progressLines) && progressLines.length > 0
+    ? progressLines.slice(-20).map(line => `- ${line}`).join('\n')
+    : '- （暂无已记录的阶段 PROGRESS，请先检查工作区改动与反馈文档现状）';
+  const sections = [
+    `# 任务断点续跑上下文 (${taskId})`,
+    '',
+    `- 任务标题：${title || taskId}`,
+    `- 续跑模式：${resumeMode === 'native' ? '原生会话续跑 (native)' : '上下文断点续跑 (context)'}`,
+    `- 任务单文档：${taskDocRel || `tasks/${taskId}-task.md`}`,
+    `- 回馈文档：${feedbackDocRel || `tasks/${taskId}-feedback.md`}`,
+    `- 完成标记：${doneMarker || `DONE-${taskId}`}`,
+    ...(outputDoc ? [`- 输出参数文档：${outputDoc}`] : []),
+    '',
+    '## 上一轮失败 / 中断信息',
+    `- 退出码：${priorExitCode ?? '未知'}`,
+    `- 原因：${priorError || '任务此前未完成或被中断'}`,
+    ...(instruction ? ['', '## 人工补充纠偏说明', instruction.trim()] : []),
+    '',
+    `## 已完成阶段进度 (已完成 ${stageSummary})`,
+    progressBlock
+  ];
+  if (logTail && logTail.trim()) {
+    sections.push('', '## 上一轮运行日志尾部', '```text', logTail.trim().slice(-4000), '```');
+  }
+  sections.push(
+    '',
+    '## 续跑执行要求',
+    '1. 先检查当前工作区已有改动与上述已完成进度，**不要重复执行或覆盖已完成阶段**。',
+    '2. 从失败/中断点接着推进剩余步骤，逐阶段向回馈文档追加 `PROGRESS:`。',
+    '3. 验证通过后再写入输出参数（如有）及独立完成标记，彻底无法继续时再写入 `BLOCKED: 原因`。'
+  );
+  return `${sections.join('\n')}\n`;
+}
+
+/**
  * 组装并写入 <taskId>.command.txt 文件（UTF-8 编码，无 BOM）
  * 严格遵从项目约定：严禁记录敏感密钥、口令或 Token
  */

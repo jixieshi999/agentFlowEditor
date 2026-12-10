@@ -2,12 +2,12 @@ import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { safeExec } from './safe-exec.js';
-import { buildCommand, getAgentParamMapping } from './agent-params.js';
+import { appendSessionResumeArgs, buildCommand, getAgentParamMapping } from './agent-params.js';
 import { supportsCodexModelEffort } from './codex-models.js';
 import { validateTaskId, assertSafePathInside } from './template-store.js';
 import { writeTaskCommandFile } from './command-writer.js';
 import { buildProxyEnv } from './settings-store.js';
-import { ChatStreamParser } from './chat-stream-parser.js';
+import { ChatStreamParser, isStaleCliSessionError } from './chat-stream-parser.js';
 import { runCodexAppServer } from './codex-app-server.js';
 
 function appendStreamingCliFlags(agentId, args) {
@@ -338,21 +338,7 @@ export class ChatService {
         // 标准单次 CLI 执行路径（支持流式行推送与 headless ask 卡死升级确认）
         const args = [...built.args];
         if (activeSessionId) {
-          if (lowerAgent === 'antigravity' || lowerAgent === 'agy') {
-            const printIdx = args.indexOf('--print');
-            if (printIdx !== -1) args.splice(printIdx, 0, '--conversation', activeSessionId);
-            else args.splice(Math.max(0, args.length - 1), 0, '--conversation', activeSessionId);
-          } else if (lowerAgent === 'gemini') {
-            args.splice(Math.max(0, args.length - 1), 0, '--resume', activeSessionId);
-          } else if (lowerAgent === 'codex') {
-            const execIdx = args.indexOf('exec');
-            if (execIdx !== -1) args.splice(execIdx + 1, 0, 'resume', activeSessionId);
-            else args.unshift('resume', activeSessionId);
-            const sIdx = args.indexOf('-s');
-            if (sIdx !== -1) args.splice(sIdx, 2);
-            const sbIdx = args.indexOf('--sandbox');
-            if (sbIdx !== -1) args.splice(sbIdx, 2);
-          }
+          appendSessionResumeArgs(lowerAgent, args, activeSessionId);
         }
         if (streaming) {
           appendStreamingCliFlags(lowerAgent, args);
@@ -478,15 +464,7 @@ export class ChatService {
         }
         if (execResult.exitCode !== 0) {
           const rawErr = (execResult.stderr || execResult.stdout || '').trim();
-          const rawErrLower = rawErr.toLowerCase();
-          const isResumeFailure = activeSessionId && !isRetry && (
-            rawErrLower.includes('no rollout found') ||
-            rawErrLower.includes('thread/resume failed') ||
-            rawErrLower.includes('conversation not found') ||
-            rawErrLower.includes('session not found') ||
-            rawErrLower.includes('failed to resume') ||
-            rawErrLower.includes('unexpected argument')
-          );
+          const isResumeFailure = activeSessionId && !isRetry && isStaleCliSessionError(rawErr);
           if (isResumeFailure) {
             isRetry = true;
             activeSessionId = null;

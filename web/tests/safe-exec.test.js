@@ -1,5 +1,8 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   safeExec,
   validateArgs,
@@ -147,6 +150,25 @@ describe('SafeExec Tests', () => {
     } else {
       const resolved = resolveWindowsCommand('node', ['--version']);
       assert.equal(resolved.isCmdFallback, false);
+    }
+  });
+
+  test('无扩展名的绝对路径会解析到同目录的 .cmd（npm sh 包装脚本）', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `afe-safeexec-${process.pid}-`));
+    try {
+      const bare = path.join(dir, 'fakecli');
+      fs.writeFileSync(bare, '#!/bin/sh\nexit 0\n', 'utf8');
+      fs.writeFileSync(`${bare}.cmd`, '@echo off\r\n', 'utf8');
+
+      const resolved = resolveWindowsCommand(bare, ['--version']);
+      if (process.platform === 'win32') {
+        const used = [resolved.executable, ...resolved.finalArgs].join(' ');
+        assert.ok(used.includes(`${bare}.cmd`), `应使用 .cmd 兄弟文件，实际解析为: ${used}`);
+      } else {
+        assert.equal(resolved.executable, bare, '非 Windows 平台不应改写路径');
+      }
+    } finally {
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
     }
   });
 

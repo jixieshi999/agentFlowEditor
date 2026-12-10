@@ -150,6 +150,33 @@ export const AGENT_PARAM_MAPPINGS = {
       auto: { mapped: false, reason: 'WorkBuddy 暂无统一官方 CLI' }
     },
     nonInteractive: []
+  },
+  codebuddy: {
+    id: 'codebuddy',
+    name: 'CodeBuddy CLI',
+    aliases: ['cbc'],
+    defaultExecutable: 'codebuddy',
+    subcommand: [],
+    model: (m) => ['--model', m],
+    effort: {
+      low: { mapped: true, args: ['--effort', 'low'] },
+      medium: { mapped: true, args: ['--effort', 'medium'] },
+      high: { mapped: true, args: ['--effort', 'high'] },
+      xhigh: { mapped: true, args: ['--effort', 'xhigh'] },
+      max: { mapped: true, args: ['--effort', 'max'] }
+    },
+    permission: {
+      ask: { mapped: true, args: ['--permission-mode', 'default'], description: '默认询问确认' },
+      'accept-edits': { mapped: true, args: ['--permission-mode', 'acceptEdits'], description: '自动批准文件编辑与常规操作' },
+      plan: { mapped: true, args: ['--permission-mode', 'plan'], description: '只读规划模式，不修改任何文件' },
+      auto: {
+        mapped: true,
+        args: ['--permission-mode', 'bypassPermissions'],
+        danger: true,
+        description: '全部自动批准（高危），跳过所有安全提示'
+      }
+    },
+    nonInteractive: ['-p', '--port', '0']
   }
 };
 
@@ -169,7 +196,7 @@ export function getAgentParamMapping(agentId) {
   return null;
 }
 
-const KNOWN_AGENT_IDS = new Set(['antigravity', 'agy', 'codex', 'gemini', 'claude', 'deepseek', 'workbuddy']);
+const KNOWN_AGENT_IDS = new Set(['antigravity', 'agy', 'codex', 'gemini', 'claude', 'deepseek', 'workbuddy', 'codebuddy', 'cbc']);
 
 export function normalizeAgentId(agentId) {
   if (!agentId || typeof agentId !== 'string') return null;
@@ -192,6 +219,54 @@ export function isAgentSource(source) {
 
 export function getCardAgentId(card) {
   return normalizeAgentId(card?.agent) || (isAgentSource(card?.source) ? normalizeAgentId(card.source) : null);
+}
+
+export function isValidCliSessionId(sessionId) {
+  return typeof sessionId === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,159}$/.test(sessionId.trim());
+}
+
+/**
+ * 为已构建的参数列表追加/改写原生 CLI 会话续跑参数（就地修改并返回 args）。
+ */
+export function appendSessionResumeArgs(agentId, args, sessionId) {
+  const lower = normalizeAgentId(agentId) || String(agentId || '').trim().toLowerCase();
+  const cleanSession = String(sessionId || '').trim();
+  if (!isValidCliSessionId(cleanSession) || !Array.isArray(args)) return false;
+
+  if (lower === 'antigravity') {
+    if (args.includes('--conversation')) return true;
+    const printIdx = args.indexOf('--print');
+    if (printIdx !== -1) args.splice(printIdx, 0, '--conversation', cleanSession);
+    else args.splice(Math.max(0, args.length - 1), 0, '--conversation', cleanSession);
+    return true;
+  }
+  if (lower === 'gemini' || lower === 'claude') {
+    if (args.includes('--resume')) return true;
+    const anchor = lower === 'gemini' ? args.indexOf('--skip-trust') : args.indexOf('--print');
+    const alt = anchor !== -1 ? anchor : args.indexOf('-p');
+    if (alt !== -1) args.splice(alt, 0, '--resume', cleanSession);
+    else args.splice(Math.max(0, args.length - 1), 0, '--resume', cleanSession);
+    return true;
+  }
+  if (lower === 'codex') {
+    const execIdx = args.indexOf('exec');
+    if (execIdx !== -1) {
+      if (args[execIdx + 1] !== 'resume') {
+        args.splice(execIdx + 1, 0, 'resume', cleanSession);
+      }
+    } else if (args[0] !== 'resume') {
+      args.unshift('resume', cleanSession);
+    }
+    for (const flag of ['-s', '--sandbox']) {
+      let idx;
+      while ((idx = args.indexOf(flag)) !== -1) {
+        const count = (idx + 1 < args.length && !String(args[idx + 1]).startsWith('-')) ? 2 : 1;
+        args.splice(idx, count);
+      }
+    }
+    return true;
+  }
+  return false;
 }
 
 export function getAgentCustomPath(settings, agentId) {

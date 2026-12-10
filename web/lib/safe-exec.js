@@ -207,6 +207,14 @@ export function decodeBuffer(buffer) {
  */
 function findInPath(cmdName, envPath = process.env.PATH) {
   if (path.isAbsolute(cmdName)) {
+    // 无扩展名的绝对路径在 Windows 上通常只是 sh 包装脚本（npm 全局目录），
+    // Node 无法直接 spawn，优先找同目录下真实可执行的 .exe/.cmd/.bat。
+    const givenExt = path.extname(cmdName).toLowerCase();
+    if (!['.exe', '.cmd', '.bat', '.com'].includes(givenExt)) {
+      for (const ext of ['.exe', '.cmd', '.bat']) {
+        if (fs.existsSync(cmdName + ext)) return cmdName + ext;
+      }
+    }
     if (fs.existsSync(cmdName)) return cmdName;
     for (const ext of ['.exe', '.cmd', '.bat']) {
       if (fs.existsSync(cmdName + ext)) return cmdName + ext;
